@@ -704,6 +704,10 @@ def selftest():
     ok = should_review("T1", ready, True, False, False) and not should_review("T1", ready, True, False, True)
     f += 0 if ok else 1
     print("ok  " if ok else "FAIL", "REVIEW2 sticky block skips the model call")
+    # YED-594: a fork never gets a model call, at any tier, ready prompt or not.
+    ok = not any(should_review(t, ready, False, False, False) for t in ("T1", "T2"))
+    f += 0 if ok else 1
+    print("ok  " if ok else "FAIL", "REVIEW3 a fork (same_repo False) never gets a model call")
 
     # adoption must fail loudly on template placeholders
     here = os.path.dirname(os.path.abspath(__file__))

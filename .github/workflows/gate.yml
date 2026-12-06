@@ -139,7 +139,11 @@ jobs:
   review:
     name: review
     needs: classify
-    if: needs.classify.outputs.run_review == 'true'
+    # Two independent fork guards (YED-594): classify's should_review() needs same_repo, and this expression
+    # refuses a fork head on its own, so the model call and its token never run for a fork even if one breaks.
+    if: >-
+      needs.classify.outputs.run_review == 'true'
+      && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: factory-review
