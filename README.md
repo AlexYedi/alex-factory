@@ -4,7 +4,8 @@ A portable, risk-tiered review and merge gate for repositories where AI agents w
 most of the code. Low-risk changes merge on deterministic checks and an independent
 model review. High-risk paths always wait for a human.
 
-Status: core v0. Not yet proven on a live repository; see [What is not verified](#what-is-not-verified).
+Status: core v0, running on one live repository (Empire_State_Events_Pipeline_Take_3) since 13 Nov 2026; see
+[What is verified, and what is not](#what-is-not-verified).
 
 ## How it works
 
@@ -205,27 +206,46 @@ done
 
 ## What is not verified
 
-Everything below needs a live GitHub repository. None of it has been exercised yet.
+Status as of 6 Dec 2026, from the first live repository (ESEP: about 190 gate runs, 158 reviews, 93 PRs since
+13 Nov). Each "verified" line names the evidence.
 
-- `workflow_call` under `pull_request_target`: that the definition really comes from the base
-  branch, and that `github.event.pull_request` reaches the called workflow.
-- Environment secrets inside a reusable workflow with `secrets: inherit`.
-- The relay and rerun chain: `workflow_run.head_sha` matching the PR head, finding the check
-  by name, and re-running a single job keeping the original event and artifacts. If it fails,
-  the check stays red and a manual re-run of the job has the same effect.
-- Environment branch policies refusing a PR run, and a PR targeting a non-main base.
+**Verified on ESEP**
+
+- `workflow_call` under `pull_request_target` takes the definition from the base branch: a change to the
+  caller only took effect after it merged (ESEP #487), and a broken caller judged its own fix (#492).
+  `github.event.pull_request` reaches the called workflow (every review keys on the PR's head SHA).
+- Environment secrets inside the reusable workflow **resolve only with `secrets: inherit`**. Removing
+  `inherit` left `decide` with "no App token" and no verdict on any PR for ~17 minutes (ESEP #487, reverted
+  by #492). Narrowing it needs `secrets:` declared under `workflow_call` first, and a test path outside
+  `pull_request_target`, since a PR can't prove its own gate.
+- The relay and rerun chain: an owner approval re-ran `decide` and turned `factory-verdict` green with no
+  bypass, and a later push dismissed the approval and turned it back to BLOCK (ESEP #478, 5 Dec).
+- Several `factory-verdict` runs on one commit: the latest counts (#478: BLOCK, then pass on the same
+  commit after approval, and the merge went through).
+- `factory-verdict` as a required check by name, with the ruleset bypass set to pull-request only.
+- `actions/checkout` of this public repository under `permissions: {}` (every classify run).
+- `claude -p` with `CLAUDE_CODE_OAUTH_TOKEN` on a Linux runner under `env -i`: 158 reviews, 0 errored.
 - ~~A GitHub App approval counting toward the required review count.~~ It doesn't, which is why
   `factory-verdict` exists.
-- Exact required-check context names, and `integration_id` pinning for reusable workflows.
-- `actions/checkout` of this public repository under `permissions: {}`.
+
+**Still not verified**
+
+- A real fork PR. `should_review` skips the review job when the head repo differs, and `decide` returns
+  `fork_not_auto_reviewed`; that is code-read and unit-tested, not exercised live. It is also the only
+  layer: the review environment's branch policy doesn't apply, because `pull_request_target` runs against
+  the base branch.
+- Environment branch policies refusing a PR run, and a PR targeting a non-main base.
+- `integration_id` pinning for reusable workflows.
 - The compare API returning a diff for a fork's head SHA. A failure resolves to T2.
-- `claude -p` with `CLAUDE_CODE_OAUTH_TOKEN`, on a Linux runner, under `env -i`.
-- Which of several `factory-verdict` runs on one commit GitHub counts (assumed the latest).
 - That code-owner review is unenforced at 0 approvals in every case. If GitHub still enforces it,
   unowned T0 and T1 paths are unaffected, but owned paths would also need an owner review.
 
 ## Known limits
 
+- **GitHub blocks `pull_request_target` on public repositories by default (seen 4 Dec 2026).** Every gate
+  run ended `startup_failure` until an Actions policy allowed exactly this workflow to use the trigger
+  (ESEP: 25 failures over 28 hours, unnoticed). Allow it explicitly when adopting, and watch for
+  `startup_failure` and missing verdicts from outside the gate (ESEP runs an external watcher).
 - **GitHub Actions check names can be forged.** A PR adding a workflow with the same job name
   can report `scan`, `factory-tests` or `factory-gate` too, and pinning `integration_id` doesn't
   prevent it. The control that holds is `factory-verdict`, which only the App key can post.
