@@ -1,205 +1,207 @@
 # Milestone 3 design: builds dispatched from Linear on the mini, under a separate user
 
-*YED-564 · drafted 2026-12-20 · status: **for Alex's approval**. Nothing below is built yet.*
+*YED-564 · v2, 2026-12-20, after the three-model council (`council-20261220-094420` in ESEP `.claude/.state/alt/`) · **approved by Alex on 2026-12-20**, including every council amendment. Build in progress.*
 
 ## What this milestone delivers
 
-Add the Linear label `factory:build` to an issue. Within about 10 minutes, the mini does three things:
+1. You write a `## Build brief` section in a Linear issue and add the label `factory:build`.
+2. Within about 10 minutes, the mini builds the change as the unprivileged user `claugemdex`.
+3. Your own user then opens the PR as `alexyedi-agent`. The gate reviews it, and you click every merge.
 
-- starts a build as the unprivileged user `claugemdex`;
-- opens an agent-authored PR (as `alexyedi-agent`), which the gate then reviews;
-- comments on the issue with the run ID and a link to the PR.
+Nothing fails silently:
+- Every run's state is mirrored to Linear labels.
+- **The start of every Claude session prints a factory status block in the terminal**, so anything stuck or failed gets fixed before new work starts.
+- A daily Slack DM sends the same report.
+- An outside heartbeat alerts you when the mini goes silent.
 
-You still click every merge. If a run is interrupted (a crash, a reboot or a quota stop), it picks up where it left off. It never opens a second branch, PR or comment. Once a day, a sweep reports any run that has stalled.
+**Out of scope:**
+- incident intake (cut by the council on 5 Dec);
+- the Command Center card (replaced by the terminal block and Slack);
+- feeding CI failures back to the builder (a separate milestone, decided after the pilot).
 
-**Out of scope** (cut by the council): incident intake.
+## Rules that hold everywhere
 
-## The core decision: the builder has no shell
-
-The roadmap's rule is: *never a subscription OAuth token inside a job that runs agent-written code*. But the builder's `claude` process has to hold an inference token. So this design makes sure no agent-written code ever runs inside the build job.
-
-- **Phase A, the agent.** It runs `claude -p` with only `Read, Edit, Write, Glob, Grep`. It has no `Bash`, no MCP servers, no hooks and no web access. It can change files in its own workspace, and that is all.
-- **Phase B, trusted code.** This is our own script from `main`; the agent didn't write it. It runs after `claude` has exited, without the Claude token. It does the git and `gh` work: checks the diff, commits, pushes and opens the PR.
-- **Tests.** Agent-written code runs only on the secret-free `factory-tests` CI runner, the same as today.
-
-This is the "safe outputs" pattern from the roadmap: a read-only agent, plus a separate, scoped step that applies the writes.
+1. **The builder holds only the Claude token.** The GitHub and Linear tokens never reach `claugemdex`.
+2. **No agent-written code runs while a token is reachable.** Agent output is data. Trusted code validates it, and only CI ever executes it (the roadmap rule).
+3. **Pushing to ESEP is publishing.** ESEP is public, so disclosure happens at `git push`, before the gate or Alex's merge click.
+   - The builder sees only the issue title and its `## Build brief` section, never comments or attachments.
+   - Adding `factory:build` means "this brief may become public".
+   - An issue without a `## Build brief` section goes to `needs_human`.
+4. **Fail closed.** A failed lookup means "unknown, retry later", never "absent".
 
 ```mermaid
 graph TB
-  subgraph "Alex's user (sameoldexpressions) — trusted, holds secrets"
+  subgraph "Alex's user — trusted, holds secrets"
     L[launchd: run-job.sh build-dispatch, every 10 min] --> D[factory_dispatch.py]
-    D <--> DB[(SQLite runs.db in esep-private)]
-    D -->|"poll: label factory:build"| LIN[Linear API]
-    E[".env / esep-private: Linear token, builder Claude token, agent GH token"] -.read.-> D
+    D <--> DB[(SQLite: runs + attempts, in esep-private)]
+    D <-->|"poll label, mirror state labels, comment"| LIN[Linear API]
+    D -->|"export tree at base SHA: no .git, no symlinks"| WS[run workspace]
+    D -->|"validate manifest, then Git Data API: blobs, tree, commit, create ref, PR"| GH[GitHub: ESEP]
   end
-  D -->|"sudo -n -u claugemdex factory-build RUN_ID<br/>secrets on stdin, never argv/env/disk"| W
-  subgraph "claugemdex — unprivileged, no secrets at rest"
-    W["/usr/local/factory/bin/factory-build (root-owned)"] --> A["Phase A: claude -p<br/>Read/Edit/Write/Glob/Grep only<br/>env: Claude token only"]
-    A --> P["Phase B: trusted apply<br/>env: GH token only<br/>fresh clone + patch, checks, push, PR"]
+  D -->|"sudo -H -n -u claugemdex factory-build<br/>request + Claude token on stdin"| W
+  subgraph "claugemdex — Claude token only, no shell, OS sandbox"
+    W["/usr/local/factory/bin/factory-build (root-owned)"] --> A["claude -p: read-only, or Read/Edit/Write if the read-only test fails"]
+    A --> M[bounded JSON manifest of proposed changes]
   end
-  P -->|"branch factory/yed-NNN + PR (marker: factory-run RUN_ID)"| GH[GitHub: ESEP]
-  GH --> G[factory gate + factory-tests on secret-free runner]
+  M --> D
+  GH --> G[factory gate + factory-tests]
   G --> AX[Alex merges]
-  D -->|"idempotent comment (marker)"| LIN
-  S[daily stall sweep] --> DB
-  S --> OUT[Slack DM + Command Center card]
+  LIN --> SS["SessionStart hook: factory status block in the terminal"]
+  D --> SL[daily Slack DM + heartbeat]
 ```
 
 ## Components
 
 ### 1. Dispatcher: `factory_dispatch.py`, run as Alex
 
-- **When it runs.** A new `build-dispatch` job in `run-job.sh`, every 10 minutes. It's code from `main` and uses the existing launchd pattern.
-- **Reconcile first, every tick** (§3). Then it looks for new work.
-- **Which issues it picks up:**
-  - Linear issues labelled `factory:build`.
-  - Not in a Done or Canceled state.
-  - Created by Alex. Only Alex can label issues in the workspace anyway; this is a second check.
-  - In the YED team. The target repo is ESEP for now, with an `alex-factory` label to switch later.
-- **One build at a time.** It claims a run in SQLite with `BEGIN IMMEDIATE` and a unique index on the issue among active states. The run ID is a ULID.
-- **The brief.** It gives the agent the issue title and description as fenced, untrusted data, plus the repo, the base SHA and the rules. It's capped at 20 KB.
-- **Calling the builder.** `sudo -n -u claugemdex /usr/local/factory/bin/factory-build`. Run details and secrets go in as JSON on stdin; the result comes back as JSON on stdout.
+- **Locks.** One Python `fcntl.flock` for the dispatcher. The builder wrapper holds a second, independent lock. One build runs at a time.
+- **Every tick:**
+  1. Check the kill switch (`esep-private/factory/STOP`).
+  2. Reconcile (§3).
+  3. Pick up new work.
+- **Claiming an issue:**
+  1. Write `claimed` to SQLite **first**. A ULID is the run ID.
+  2. Then swap the label `factory:build` for `factory:building`.
+  3. Record that the label swap was acknowledged.
+  - `factory:build` is a trigger that is used once. Its absence never cancels a run. Only Done, Canceled or `factory:cancel` does.
+  - If you re-apply `factory:build` during an active run, it's deferred and a comment says so. It is never silently used up.
+- **Limits:** 3 attempts per run, and a daily build cap that survives restarts.
+- **Source:** it exports the repo tree at the pinned base SHA with no `.git`, no symlinks and nothing from outside the tree (none of the `.env` links that worktrees have) into `~claugemdex/runs/<run>/<attempt>/`, outside any git tree.
+- **Publication**, after the manifest passes validation (§2):
+  1. Build the commit with the GitHub Git Data API: blobs, then a tree on the base tree, then a commit with a `Factory-Run: <run>` trailer.
+  2. Store the expected commit SHA.
+  3. Create the branch `factory/yed-NNN-<run>`. This fails if the branch exists, which makes it a create-only-if-missing step.
+  4. Open the PR through the REST API with a **fixed template**: issue key, run ID, base SHA, file count and `Refs YED-NNN`. The agent writes no text in it.
+- **Linear comment:** uses a client-supplied ID derived from the run ID (UUIDv5), so a retry can't post twice. Verified on day 1; if Linear doesn't support it, an exhaustive marker check, described honestly as "reconciled, not exactly-once". A short private summary from the model may go in this comment, because Linear is private and the public PR is not.
 
-### 2. Builder wrapper: `factory-build`, run as claugemdex
+### 2. Builder: `factory-build`, run as claugemdex
 
-The wrapper itself is root-owned (`root:wheel 755`), so neither user can change it.
+- **Ownership.** The script is root-owned, as is its whole path, its interpreter (`/usr/bin/python3 -I`) and the `claude` binary it calls (its real path, with `DISABLE_AUTOUPDATER=1`). `~claugemdex` is root-owned too, with only `~/runs` writable.
+- **Startup.** It rejects any command-line argument. It reads the whole request from stdin before starting a child process, then runs `env -i` with `umask 077`, `GIT_CEILING_DIRECTORIES=<run dir>` and a fresh `CLAUDE_CONFIG_DIR` per attempt. A 45-minute timeout applies.
+- **The agent:** `claude -p --strict-mcp-config --setting-sources ""`, with a root-owned settings file: `disableAllHooks`, deny-all outside the workspace, no MCP, no web.
+  - **Preferred mode, if the day-1 test passes:** tools `Read, Glob, Grep` only. The model returns its proposed edits as structured data: a path, the expected original hash and an exact replacement, or the content of a new file, or a deletion. This meets ESEP's invariant "no agent that reads untrusted text holds write tools" as written.
+  - **Fallback:** `Read, Edit, Write, Glob, Grep` inside the macOS sandbox (`sandbox-exec`). The wrapper then emits a manifest of final file contents and deletions.
+- **OS sandbox.** It denies writes outside the run folder, reads under `/Users` and `/private/tmp` outside it, and local or LAN network access. If the sandbox fails to start, the run doesn't start. Testing it is time-boxed to 3 hours. It's tested with a plain script as well as through the model, because a model declining to act proves nothing. If it can't be made to hold, Alex decides whether the pilot runs on application-level rules alone.
+- **Output:** one bounded JSON manifest on stdout.
 
-1. Start from `env -i` with `umask 077`. Make a fresh `~/runs/<run_id>/`, clone the repo at the base SHA, and set `CLAUDE_CONFIG_DIR` to a fresh per-run folder. That way, nothing the agent wrote in an earlier run can change this one.
-2. **Phase A.** The only secret in this environment is `CLAUDE_CODE_OAUTH_TOKEN`. The command:
-
-   ```
-   claude -p --tools "Read,Edit,Write,Glob,Grep" --strict-mcp-config --setting-sources ""
-          --settings <root-owned file> --permission-mode acceptEdits --output-format json
-   ```
-
-   The root-owned settings file sets `disableAllHooks: true`. It also denies Edit and Write on `.git/**`, `.github/workflows/**` and `.claude/**`, and on anything outside the workspace.
-
-   The run times out after 45 minutes. Token use and the result go to the run record.
-3. **Phase B.** The only secret in this environment is the agent's GitHub token.
-   - **Take the change out.** `git -c core.hooksPath=/dev/null diff --binary --no-ext-diff --no-textconv` produces a patch from the agent's workspace.
-   - **Apply it to a clean copy.** Make a *fresh* clone and apply the patch there. A tampered `.git/config` in the agent's workspace can't follow the change.
-   - **Reject the run** if the patch touches `.git`, `.github/workflows/`, `.claude/settings*.json` or `CLAUDE.md`, or adds symlinks. Also reject it if it's empty, over 50 files or over 2,000 lines. Each rejection is recorded as `needs_human` with the reason.
-   - **Commit** as alexyedi-agent, with hooks off.
-   - **Push** to `factory/<issue-key>`. Never force-push.
-   - **Open the PR** with `gh pr create`. The body includes `<!-- factory-run: RUN_ID -->`, a summary written by the agent (as data) and `Refs YED-NNN`.
-4. Delete the workspace once the run succeeds. Keep it for 7 days if the run fails, for diagnosis.
+**Manifest validation.** The dispatcher treats the manifest as hostile:
+- **Paths** are case-folded and NFC-normalised, and must be relative and inside the repo.
+- **Rejected paths:** `.git/**`, `.github/**`, `.claude/**`, `**/CLAUDE.md`, `.mcp.json`, `.gitattributes`, `.gitmodules`, private-file patterns, privacy guards and data contracts.
+- **Content:** UTF-8 text only. No binaries, symlinks or mode changes.
+- **Limits:** at most 50 files, 2,000 changed lines and 500 KB.
+- **Secrets:** a token-pattern scan.
+- **Any failure** puts the run in `needs_human` with the reason.
 
 ### 3. Run states and recovery
 
 ```
-claimed → building → built → pushed → pr_open        (success, terminal)
-            ↘ quota_wait(retry_at) → claimed
-            ↘ failed(reason) | needs_human(reason)  (terminal until the label is re-applied)
+claimed → building → validated (manifest saved) → committed (SHA saved) → pushed → pr_open → done
+          ↘ quota_wait(retry_at) → building
+          ↘ failed(reason) | needs_human(reason)
+notified (the Linear comment) is tracked separately from the run state
 ```
 
-The only side effects happen in Phase B and in Linear comments. Each one checks before it acts, keyed on things that never change:
+- **Phase A never re-runs once a manifest is saved.**
+- **Each attempt** gets a new workspace; a half-written one is never reused.
+- **A builder that outlives a crashed dispatcher** holds its own lock. The new dispatcher waits for it, and the old builder can't publish anything.
 
 | Found on restart | Action |
 |---|---|
-| A PR exists with the run marker | Mark `pr_open`; post the Linear comment if it's missing |
-| Branch `factory/<key>` exists, but no PR | Run Phase B's PR step only |
-| Nothing on GitHub, run in `building` or `built` | Start Phase A again from scratch (`attempt += 1`, same run ID). Phase A has no side effects, so this is safe. |
-| A branch exists that *isn't* from this run (another session made it) | `needs_human`. Never overwrite it. |
+| `claimed`, label not yet swapped | Swap the label; the request isn't lost |
+| `building`, builder lock free, no manifest | New attempt, up to 3 |
+| `validated`, no commit | Build the commit from the saved manifest |
+| `committed`, ref absent (confirmed, not a lookup error) | Create the ref |
+| Ref present with the expected SHA | Find the PR by exact head ref across **all** states; create it if it's missing |
+| Ref present with a different SHA | `needs_human`, never overwrite |
+| PR closed without merging | `done(closed)`, never recreate |
+| Any GitHub or Linear lookup error | Retry next tick; never treat it as absent |
 
-Every Linear comment carries the same marker, and is posted only if no comment with that marker exists yet.
+Every transition updates the issue's status label (`factory:building`, `factory:pr-open`, `factory:needs-human`, `factory:failed`, `factory:quota-wait`). The status block (§4) reads those labels.
 
-### 4. Quota as a job state
+### 4. Nothing fails silently: terminal, Slack, heartbeat
 
-When `claude -p` reports a usage or rate limit, the run doesn't fail and nothing alerts. The run moves to `quota_wait` with a `retry_at` time: the limit's reset time if it says one, otherwise one hour later. The dispatcher won't start any build before that time. If a run has been waiting over 24 hours, the stall sweep reports it.
+- **Session-start status block** (Alex asked for this on 20 Dec).
+  - **What it is:** a SessionStart hook that runs on every Claude session on any machine. It's the same pattern as the existing `linear-priorities.sh`, and it reads Linear, so it needs no SSH and works from the laptop, the mini or a cloud session.
+  - **What it prints in the terminal:**
+    - every `factory:needs-human`, `factory:failed` and `factory:quota-wait` issue (over 24 hours), with the reason and the one action that fixes it;
+    - any run sitting in `factory:building` for over 2 hours;
+    - any PR from a run that has been open more than 3 days;
+    - when the mini last sent a heartbeat. If it's over 2 hours ago, the block says so in red.
+  - **When it's quiet:** a healthy factory prints one line.
+- **Daily Slack DM, 05:30:** the same content, sent by the ESEP bot, plus `sweeps/factory-<date>.json`. Slack is the push channel for when no session is open. The session block is the pull channel. Both read the same data.
+- **Heartbeat.** The mini writes a timestamp somewhere outside it on every dispatcher tick. A cloud check alerts on Slack when it's more than 2 hours old. That covers power cuts, FileVault waits and crashed launchd jobs.
 
-### 5. Daily stall sweep
+### 5. FileVault test
 
-Added to the existing 05:30 daily slot. It reports:
+`sudo fdesetup authrestart` while a run is in progress. Then check three things: the dispatch job restarts without a login (which tells us whether it's a LaunchDaemon or a LaunchAgent question), the run recovers through §3, and no duplicate appears. An unplanned power cut needs someone at the mini, and the heartbeat is how it gets noticed.
 
-- runs in a non-terminal state for more than 2 hours;
-- runs in `quota_wait` for more than 24 hours;
-- runs in `needs_human` or `failed`;
-- PRs open more than 3 days with no review movement;
-- issues labelled `factory:build` that have no run.
+## Release gates before the first unattended run
 
-**Destination: a Command Center card**, as the roadmap asks. The catch: the Command Center is a claude.ai artifact, and today only interactive sessions can write to it, through ArtifactData. So:
-
-- **For Milestone 3:** the sweep sends a Slack DM through the existing ESEP bot, and writes `sweeps/factory-<date>.json`.
-- **Spike, about 2 hours:** test whether a headless `claude -p` with only the artifacts connector can write the card. If it can, the sweep writes it directly. If not, the next session that touches the track posts the card.
-
-### 6. FileVault pre-boot test
-
-On Apple silicon, the disk can't unlock itself after a power cut; someone has to type the password at the machine. So the test has two halves:
-
-1. **Planned restart.** Run `sudo fdesetup authrestart` while a build is mid-run in Phase A. Check that launchd jobs restart, the run recovers through §3, and no duplicates appear.
-2. **Unplanned restart.** A plain reboot. Measure how long it takes for anything to notice the mini has gone silent. Today nothing alerts. A cloud heartbeat check (a missing heartbeat for 2 hours sends an alert) is listed as the fix; it's a small follow-on, not part of the 3 days.
+1. **Workflow audit.**
+   - Check every ESEP workflow that fires on `push` to `factory/**`, `pull_request`, `pull_request_target` or `workflow_run`.
+   - For each, check its runner, its permissions, `persist-credentials`, and whether any job that holds the App token or inherited secrets runs code from the proposed head.
+   - Check the reusable gate at the **pinned** commit, not core-v0's tip.
+   - Any agent-controlled code reaching the mini, or a credential-bearing job, blocks this milestone.
+2. **Conformance and crash tests pass on the pinned binary.**
+   - **Planted-attack tests.** A repo plants hooks, `.mcp.json`, a `!` skill command and a `.Git/config` fsmonitor setting. Each must do nothing. A read outside the workspace must be refused.
+   - **Positive test.** A new file plus a new test survives end to end.
+   - **Crash tests.** A crash is injected before and after every external write.
+3. **The dispatch job keeps working after `authrestart`.**
 
 ## The one-time setup Alex runs (needs sudo)
 
-The builder can't run today's `claude` binary: it's under `~/.local/share/claude` in Alex's home, which is now `700`. The fix is a root-owned copy that only Alex can update. That copy also means the agent can never replace the binary that holds the token.
+The exact commands come in the wrapper PR, so you install code you've already reviewed. In outline:
+- a root-owned `/usr/local/factory/` (bin, etc and the `claude` copy, version-pinned);
+- a root-owned `~claugemdex` with only `~/runs` writable;
+- one sudoers line, checked with `visudo -c` before it's installed:
 
 ```
-sudo mkdir -p /usr/local/factory/bin /usr/local/factory/etc
-sudo cp "$(readlink ~/.local/bin/claude)" /usr/local/factory/bin/claude
-sudo install -m 755 <alex-factory checkout>/builder/factory-build /usr/local/factory/bin/factory-build
-sudo install -m 644 <alex-factory checkout>/builder/builder-settings.json /usr/local/factory/etc/builder-settings.json
-sudo chown -R root:wheel /usr/local/factory
-echo 'sameoldexpressions ALL=(claugemdex) NOPASSWD: /usr/local/factory/bin/factory-build' | sudo tee /etc/sudoers.d/factory-build
-sudo chmod 440 /etc/sudoers.d/factory-build && sudo visudo -c
+sameoldexpressions ALL=(claugemdex) NOPASSWD: /usr/local/factory/bin/factory-build ""
 ```
 
-- **Scope of the sudo rule.** It lets your user run that one root-owned script as `claugemdex`, and nothing else. It gives no root access.
-- **Updating Claude Code for the builder.** Repeat the `cp` line. This is deliberate: it pins the version.
-- **`gh` and `git`.** The builder uses `/opt/homebrew/bin/gh` and `/usr/bin/git`. They're owned by you and by root, and readable by everyone, so the builder can run them but not change them.
+The trailing `""` means "no arguments allowed". The dispatcher calls `sudo -H -n -u claugemdex /usr/local/factory/bin/factory-build` with no arguments.
 
 ## Credentials
 
-| Secret | Where it's stored | Who sees it | Notes |
-|---|---|---|---|
-| Builder Claude token | `~/Developer/esep-private/factory-builder.env` (yours, `600`) | Phase A's environment only | A **separate** `claude setup-token`, so you can revoke it without touching the runner's token |
-| `alexyedi-agent` GitHub token | Same file | Phase B's environment only | Already exists; it can't push workflow files, which is a useful second stop |
-| Linear API token | Existing `.env` | Dispatcher only | It's never passed to claugemdex |
+| Secret | Where it's stored | Reaches |
+|---|---|---|
+| Builder Claude token (its own `claude setup-token`; revocable separately, but usage limits are shared) | `esep-private/factory-builder.env`, Alex's, `600` | The builder's `claude` process only, through stdin |
+| `alexyedi-agent` GitHub token | Same | The dispatcher only |
+| Linear API token | Existing `.env` | The dispatcher and the session hook only |
 
-claugemdex never stores a secret, and none goes through argv, the environment of the wrong phase, or a log.
+## Pilot
 
-## Options weighed
+About ten small, well-specified issues that already have an automated check. No dependency upgrades, migrations, authentication changes or large refactors.
 
-| | **A. No shell (recommended)** | B. Shell in Claude Code's sandbox | C. LaunchDaemon as claugemdex, secrets in its home |
-|---|---|---|---|
-| Agent-written code runs next to the token | Never | Yes: inside the sandbox, with the token in the parent process | Yes, if it gets a shell |
-| Agent can run tests before opening the PR | No; CI does it | Yes | — |
-| Agent can read its own secrets | No (no shell; none on disk) | Depends on how well the sandbox holds | **Yes: the Read tool can open them** |
-| Build effort | ~3 days | ~4–5 days, plus proving the sandbox holds | ~3 days |
-| Meets the roadmap's token rule | **Yes** | Arguable | No |
+Measures:
+- the CI pass rate on the first attempt;
+- the share merged without manual edits;
+- **Alex's active minutes per merged PR** (the main one);
+- the time from dispatch to a useful PR;
+- the rejection rate and the quota-wait rate.
 
-**Recommendation: A.** The cost is that PR quality depends on a single attempt with no local test loop. That's `[MVP-OK]` because CI and the gate catch failures, and you review every PR.
-
-**Tech debt to log:** there's no loop that feeds CI failures back to the builder. When it's needed, the dispatcher can rerun the builder with the failed check's log as data. That's about a day, and it should wait until the Milestone 3 runs show how often PRs fail CI.
-
-## Gotchas
-
-- 🔴 **Hooks and settings are the hidden way to run code.** With no Bash, Claude Code hooks are the remaining route for the agent to execute code. The design closes it three ways: hooks are disabled, only the root-owned settings load, and each run gets a fresh config folder. The interrupt test must include a run where the repo itself sets hooks, to prove they don't fire.
-- 🔴 **Git hooks and the workspace's `.git/config`.** If Phase B committed inside the agent's workspace, a hook or filter the agent planted would run. Phase B commits in a fresh clone, from a patch, with hooks off.
-- ⚠️ **`sudo` strips the environment.** That's intended: secrets go on stdin. Test that `sudo -n` works from a launchd job with no terminal; a `requiretty` setting would break it.
-- ⚠️ **The builder's `claude` won't update itself.** That's deliberate, but the version will drift from yours. The weekly metrics card should show both versions.
-- ⚠️ **Agent-written PR summaries are untrusted text.** They go in the PR body only below a fixed header that says the agent wrote it. The gate already treats PR text as data.
-- ⚠️ **Rate limits.** The dispatcher makes about 3 Linear reads per tick. GitHub calls happen only during a build, about 10 per run, using the agent's token, which has its own 5,000-an-hour budget, not the 60-an-hour shared one.
-- ⚠️ **There's no headless way to write the Command Center** (§5). That's why the spike is listed.
+These numbers decide whether the CI-feedback loop (2–3 days) is worth building.
 
 ## Time investment
 
-| Task | Estimate | Confidence |
+| Work | Hours | Confidence |
 |---|---|---|
-| `factory-build` wrapper + settings file + patch checks | 4–6 h | High |
-| Dispatcher: Linear poll, SQLite claim, state machine, idempotent PR and comment | 6–8 h | Medium |
-| Reconcile + quota state, plus a selftest with fake GitHub and Linear (the gate_watch pattern) | 4–6 h | Medium |
-| Alex's sudo setup + first real run on a small issue | 1–2 h (30 min of Alex's time) | High |
-| Interrupt and recover test: kill during A, between A and B, and after push | 2–3 h | Medium |
-| Stall sweep + Slack + Command Center spike | 3–4 h | Low (the spike) |
-| FileVault planned-restart test | 1 h | High |
-| Docs: `mini-runner.md` and `factory-merge-tiers.md` | 1–2 h | High |
-| Gotcha budget, +25% | ~5 h | — |
-| **Total** | **~3–3.5 focused days** | Medium |
+| Day 1: read-only structured-edit test (3 tasks), Linear comment-ID test, headless `claude` under launchd + sudo | 4–6 | Medium |
+| Workflow audit + publication policy | 3–5 | Medium |
+| Wrapper, sandbox time-box, manifest validation | 10–12 | Medium |
+| Dispatcher, Git Data API publication, Linear state labels and recovery | 8–10 | Medium |
+| Session status hook, Slack DM, heartbeat | 4–5 | High |
+| Conformance and crash tests | 7–9 | Medium |
+| Install, FileVault test, pilot start, docs | 4–6 | High |
+| **Total** | **40–53 h, about 5–6 focused days** (the council's 25% gotcha allowance is inside the ranges) | Medium |
 
-## Decisions for Alex
+## Decisions (approved by Alex, 2026-12-20)
 
-1. **The builder has no shell** (option A). *Recommendation: yes.*
-2. **A separate Claude token for the builder**, made with `claude setup-token`. *Recommendation: yes. It's revocable on its own.*
-3. **The sudo setup above**: a root-owned script and Claude binary, plus one sudoers line. *Recommendation: yes, once the wrapper PR is merged, so you install code you've already reviewed.*
-4. **First target**: ESEP only. alex-factory gets a label later. *Recommendation: yes.*
-5. **Stall sweep**: a Slack DM now, and a Command Center card once the spike shows a headless writer works. *Recommendation: yes.*
+1. The builder has no terminal. Try the read-only mode first; the sandboxed editing builder is the fallback.
+2. A separate Claude token for the builder.
+3. The sudo setup, with only the Claude token crossing, the tightened sudoers line and root-owned paths.
+4. ESEP first, provided the workflow audit passes. The build-brief rule is accepted.
+5. Failures appear front and centre in the terminal at the start of every session, plus a daily Slack DM and an outside heartbeat. No Command Center test.
+6. Recovery and the sudoers fixes as written.
+7. The release gates before the first unattended run.
+8. Slack is the push channel; the terminal block is the pull channel.
