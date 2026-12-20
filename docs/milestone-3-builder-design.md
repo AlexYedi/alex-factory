@@ -72,7 +72,7 @@ graph TB
   2. Store the expected commit SHA.
   3. Create the branch `factory/yed-NNN-<run>`. This fails if the branch exists, which makes it a create-only-if-missing step.
   4. Open the PR through the REST API with a **fixed template**: issue key, run ID, base SHA, file count and `Refs YED-NNN`. The agent writes no text in it.
-- **Linear comment:** uses a client-supplied ID derived from the run ID (UUIDv5), so a retry can't post twice. Verified on day 1; if Linear doesn't support it, an exhaustive marker check, described honestly as "reconciled, not exactly-once". A short private summary from the model may go in this comment, because Linear is private and the public PR is not.
+- **Linear comment:** uses a client-supplied ID derived from the run ID, so a retry can't post twice. **Verified on day 1:** Linear rejects a UUIDv5 but accepts a deterministic ID with the v4 shape (`uuid.UUID(bytes=sha256(run:kind)[:16], version=4)`). A second create with the same ID returns `conflict on insert of Comment`, and the issue keeps exactly one copy. The dispatcher treats that conflict as success. A short private summary from the model may go in this comment, because Linear is private and the public PR is not.
 
 ### 2. Builder: `factory-build`, run as claugemdex
 
@@ -134,6 +134,18 @@ Every transition updates the issue's status label (`factory:building`, `factory:
 ### 5. FileVault test
 
 `sudo fdesetup authrestart` while a run is in progress. Then check three things: the dispatch job restarts without a login (which tells us whether it's a LaunchDaemon or a LaunchAgent question), the run recovers through §3, and no duplicate appears. An unplanned power cut needs someone at the mini, and the heartbeat is how it gets noticed.
+
+## Day-1 results (2026-12-20)
+
+- **Read-only builder: passed, so it's the M3 mode.** The tool was `claude -p --tools "Read,Glob,Grep" --json-schema ...` on a `.git`-free export of ESEP's main branch. It ran three tasks:
+  1. a 5xx retry in `gate_watch.gh()` with three selftest cases;
+  2. extracting `gh()` into a new `ghread.py` module and updating its callers;
+  3. an environment variable plus documentation across 3 files.
+
+  All three returned valid structured edits in 19–40 s (3–7 turns). The edits applied with every replace string matching exactly once, compiled, and passed the selftest (10/10, 7/7 and 13/13). Task 3 also found and kept a hidden link between the lookback and the override window. The sandboxed editing builder stays the fallback for large refactors.
+- **Linear client comment ID: passed**, with a v4-shaped ID (see §1).
+- **Workflow audit (gate 1): passed** (see YED-564).
+- **Headless `claude` under launchd + sudo: waiting** for Alex's sudo setup.
 
 ## Release gates before the first unattended run
 
