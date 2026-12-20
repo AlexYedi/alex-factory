@@ -632,7 +632,15 @@ def selftest():
     gate = _load_text(gate_path) or ""
     artifact = gate[gate.index("name: gate-data"):gate.index("retention-days")]
     check("REVIEW no derived result in a public artifact", "tier.json" not in artifact and "decision" not in artifact)
-    check("REVIEW no blocklist outside the decide job", gate.index("FACTORY_NAME_BLOCKLIST:") > gate.index("  decide:"))
+    # YED-594: the blocklist name may also appear above `jobs:`, in the workflow_call `secrets:` declaration. That
+    # declaration gives no job the value; every read of it must still sit inside decide.
+    jobs_at, decide_at = gate.index("\njobs:"), gate.index("  decide:")
+    head = "".join(ln for ln in gate[:jobs_at].splitlines(True) if not ln.lstrip().startswith("#"))
+    check("REVIEW no blocklist outside the decide job",
+          gate[jobs_at:].index("FACTORY_NAME_BLOCKLIST") + jobs_at > decide_at
+          and all(m.start() > decide_at for m in re.finditer(r"secrets\.FACTORY_NAME_BLOCKLIST", gate))
+          and head.count("FACTORY_NAME_BLOCKLIST") == 1
+          and re.search(r"\n    secrets:\n(?:      .*\n|        .*\n)*?      FACTORY_NAME_BLOCKLIST:\n(?:        .*\n)*?        required: false\n", head) is not None)
     check("REVIEW live head compared before approving", 0 < gate.index('"$live" != "$HEAD_SHA"') < gate.index("event=APPROVE"))
     check("REVIEW comment fetch for the cache is gone from classify", "issues/$PR/comments" not in gate[:gate.index("  decide:")])
     check("REVIEW2 artifacts kept 30 days", gate.count("retention-days: 30") == 2 and "retention-days: 1\n" not in gate)

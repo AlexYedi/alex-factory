@@ -41,6 +41,24 @@ on:
       overlay_path:
         type: string
         default: .github/factory-overlay.md
+    # YED-594 part 1: the only secrets the gate reads, so a caller can pass these by name instead of
+    # `secrets: inherit` (which hands over every repo-level secret). Optional on purpose: today's inherit callers keep
+    # working unchanged, and each job still reads its own from the factory-review / factory-decide environment.
+    # Drop `inherit` in a caller only after the named path is proven on a test caller (#487 broke the verdict for
+    # ~17 min by dropping it with no declaration here).
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: review job only (factory-review environment)
+        required: false
+      FACTORY_APP_ID:
+        description: decide job only; the App's client id (factory-decide environment)
+        required: false
+      FACTORY_APP_PRIVATE_KEY:
+        description: decide job only (factory-decide environment)
+        required: false
+      FACTORY_NAME_BLOCKLIST:
+        description: decide job only (factory-decide environment)
+        required: false
 permissions:
   contents: read
 jobs:
