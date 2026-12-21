@@ -231,7 +231,10 @@ def build(paths, stdin):
     if paths.check_install:
         if pwd.getpwuid(os.geteuid()).pw_name != BUILDER_USER:
             raise Refused(3, f"must run as {BUILDER_USER}")
-        for path in (os.path.realpath(sys.argv[0]), paths.claude, paths.settings):
+        # paths.claude may be a root-owned link into the app bundle: check the
+        # link and what it points to.
+        for path in (os.path.realpath(sys.argv[0]), paths.claude,
+                     os.path.realpath(paths.claude), paths.settings):
             root_owned(path)
     req = read_request(stdin)
     workspace = workspace_for(paths, req)
