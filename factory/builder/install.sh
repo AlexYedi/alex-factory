@@ -6,7 +6,8 @@
 #
 # What it does, and nothing else:
 #   1. /usr/local/factory/{bin,etc,libexec}, root-owned: the wrapper, its settings
-#      and a pinned copy of Alex's current claude binary (re-run to update it).
+#      and a pinned copy of Alex's current claude, its whole app bundle when it
+#      ships as one (re-run to update it). The pinned claude must start.
 #   2. ~claugemdex becomes root:staff 750. runs/ is Alex's (exports, readable by
 #      the builder); work/ is the builder's own scratch (700).
 #   3. /etc/sudoers.d/factory-builder, the one line, checked with visudo first.
@@ -34,8 +35,33 @@ echo "install: from $SRC at $(git -C "$SRC/.." rev-parse --short HEAD)"
 install -d -o root -g wheel -m 755 "$ROOT" "$ROOT/bin" "$ROOT/etc" "$ROOT/libexec"
 install -o root -g wheel -m 755 "$SRC/factory_build.py" "$ROOT/bin/factory-build"
 install -o root -g wheel -m 644 "$SRC/builder/builder-settings.json" "$ROOT/etc/builder-settings.json"
-install -o root -g wheel -m 755 "$CLAUDE_REAL" "$ROOT/libexec/claude"
-echo "install: claude $("$ROOT/libexec/claude" --version 2>/dev/null | head -1) pinned at $ROOT/libexec/claude"
+# claude 2.1.35x ships as a signed app bundle whose signature covers its
+# Info.plist: a bare copy of the binary is killed at launch. Copy the whole
+# bundle and point a root-owned link at its executable. Older flat binaries are
+# copied as they are.
+case "$CLAUDE_REAL" in
+  *.app/Contents/MacOS/claude)
+    APP="${CLAUDE_REAL%/Contents/MacOS/claude}"
+    rm -rf "$ROOT/libexec/claude.app.new"
+    ditto "$APP" "$ROOT/libexec/claude.app.new"
+    chown -R root:wheel "$ROOT/libexec/claude.app.new"
+    chmod -R go-w "$ROOT/libexec/claude.app.new"
+    codesign -v "$ROOT/libexec/claude.app.new" || die "copied claude bundle fails its signature check"
+    rm -rf "$ROOT/libexec/claude.app"
+    mv "$ROOT/libexec/claude.app.new" "$ROOT/libexec/claude.app"
+    rm -f "$ROOT/libexec/claude"
+    ln -s claude.app/Contents/MacOS/claude "$ROOT/libexec/claude"
+    chown -h root:wheel "$ROOT/libexec/claude"
+    ;;
+  *)
+    rm -rf "$ROOT/libexec/claude.app"
+    rm -f "$ROOT/libexec/claude"
+    install -o root -g wheel -m 755 "$CLAUDE_REAL" "$ROOT/libexec/claude"
+    ;;
+esac
+CLAUDE_VERSION="$("$ROOT/libexec/claude" --version 2>/dev/null | head -1 || true)"
+[ -n "$CLAUDE_VERSION" ] || die "the pinned claude does not run"
+echo "install: claude $CLAUDE_VERSION pinned at $ROOT/libexec/claude"
 
 HOME_DIR="/Users/$BUILDER"
 chown root:staff "$HOME_DIR"
