@@ -145,7 +145,9 @@ Every transition updates the issue's status label (`factory:building`, `factory:
   All three returned valid structured edits in 19–40 s (3–7 turns). The edits applied with every replace string matching exactly once, compiled, and passed the selftest (10/10, 7/7 and 13/13). Task 3 also found and kept a hidden link between the lookback and the override window. The sandboxed editing builder stays the fallback for large refactors.
 - **Linear client comment ID: passed**, with a v4-shaped ID (see §1).
 - **Workflow audit (gate 1): passed** (see YED-564).
-- **Headless `claude` under launchd + sudo: waiting** for Alex's sudo setup.
+- **Headless `claude` under launchd + sudo: passed** once the install was fixed. The wrapper ran as `claugemdex` through the sudoers rule, both from SSH (8 s, 6 turns) and from a launchd job (7 s, 5 turns). Each run returned a correct two-file change.
+  - **Gotcha found:** `claude` 2.1.353 ships as a signed app bundle, and a bare copy of its binary is killed at launch.
+  - **Fix (PR #14):** the install copies the whole bundle, and it now fails unless the pinned `claude` starts.
 
 ## Release gates before the first unattended run
 
