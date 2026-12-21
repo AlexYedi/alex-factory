@@ -1,0 +1,4 @@
+# /etc/sudoers.d/factory-builder (root:wheel 0440), installed by install.sh after `visudo -cf`.
+# The dispatcher, as Alex, may start the builder wrapper as claugemdex and nothing else.
+# The trailing "" means no arguments are allowed.
+sameoldexpressions ALL=(claugemdex) NOPASSWD: /usr/local/factory/bin/factory-build ""
