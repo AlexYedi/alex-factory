@@ -135,6 +135,30 @@ Every transition updates the issue's status label (`factory:building`, `factory:
 
 `sudo fdesetup authrestart` while a run is in progress. Then check three things: the dispatch job restarts without a login (which tells us whether it's a LaunchDaemon or a LaunchAgent question), the run recovers through §3, and no duplicate appears. An unplanned power cut needs someone at the mini, and the heartbeat is how it gets noticed.
 
+### 6. Getting better through use (added 2026-12-21, approved by Alex)
+
+Without a learning loop, build 50 would need as much back-and-forth as build 1. Each back-and-forth has one of four causes: an unclear brief, a repo convention the builder didn't know, a wrong change, or a rule that's too tight. M3 builds the foundation for learning from them; the loop itself comes after the pilot.
+
+**In M3:**
+1. **Capture from the first run.** For each run, SQLite stores:
+   - the brief;
+   - each attempt, with its outcome and reason;
+   - the checker's refusal reason;
+   - CI results and rounds;
+   - **the diff between the builder's proposed change and what Alex merged.** The dispatcher saves this when the PR closes. It's the strongest signal of what the builder got wrong.
+2. **Brief check before building.** The dispatcher checks three things in the brief: what should change, how to verify it, and where in the code. If something is missing, the dispatcher posts one specific question on the issue and the run goes to `needs_human` without using up an attempt.
+3. **Repo build notes.** A short notes file per repo, `factory/build-notes/<repo>.md`, lives in alex-factory and is installed root-owned with the wrapper.
+   - The wrapper adds it to the prompt.
+   - Each note cites the runs that justify it.
+   - It's capped at 4 KB.
+   - It changes only through a PR that Alex merges.
+
+**After the pilot:**
+- **Revise loop**, YED-655: `factory:revise` plus Alex's Linear comment reruns the build. Feedback comes only from Linear, never from public PR comments.
+- **Weekly retro**, YED-656: an agent reads the week's runs and edit diffs, then proposes changes to the notes, the brief check and the limits as a PR. It also sends a Slack trend of Alex's active minutes per merged PR, edits per PR and rounds per issue.
+
+**Rule:** nothing changes the builder's prompt automatically. A self-updating prompt fed by what it reads opens a path for prompt injection and drift. Every lesson goes through a reviewed PR.
+
 ## Day-1 results (2026-12-20)
 
 - **Read-only builder: passed, so it's the M3 mode.** The tool was `claude -p --tools "Read,Glob,Grep" --json-schema ...` on a `.git`-free export of ESEP's main branch. It ran three tasks:
@@ -207,7 +231,8 @@ These numbers decide whether the CI-feedback loop (2–3 days) is worth building
 | Session status hook, Slack DM, heartbeat | 4–5 | High |
 | Conformance and crash tests | 7–9 | Medium |
 | Install, FileVault test, pilot start, docs | 4–6 | High |
-| **Total** | **40–53 h, about 5–6 focused days** (the council's 25% gotcha allowance is inside the ranges) | Medium |
+| Learning foundation (added 21 Dec): capture with edit diffs, brief check, build notes | 4–5 | Medium |
+| **Total** | **44–58 h, about 5½–7 focused days** (the council's 25% gotcha allowance is inside the ranges) | Medium |
 
 ## Decisions (approved by Alex, 2026-12-20)
 
@@ -219,3 +244,4 @@ These numbers decide whether the CI-feedback loop (2–3 days) is worth building
 6. Recovery and the sudoers fixes as written.
 7. The release gates before the first unattended run.
 8. Slack is the push channel; the terminal block is the pull channel.
+9. (21 Dec) Add the learning foundation to M3: capture with edit diffs, the brief check and build notes. The revise loop (YED-655) and the weekly retro (YED-656) follow the pilot. Lessons change the builder only through a reviewed PR.
