@@ -106,14 +106,20 @@ def read_base(base_dir, path):
     """Return the base file's text, or None if it does not exist. Never follows a link."""
     full = os.path.join(base_dir, *path.split("/"))
     # Every parent must be a real directory, so a planted symlinked dir can't redirect a read.
+    # Folder names must match exactly too: on a case-insensitive disk `.Claude/Scripts/x` would read the real
+    # `.claude/scripts/x` and then commit a second, differently cased copy.
     current = base_dir
     for part in path.split("/")[:-1]:
-        current = os.path.join(current, part)
         try:
-            mode = os.lstat(current).st_mode
+            names = os.listdir(current)
         except FileNotFoundError:
             return None
-        if not stat.S_ISDIR(mode):
+        if part not in names:
+            if any(n.casefold() == part.casefold() for n in names):
+                raise ManifestError(f"{path}: folder {part!r} differs only in case from an existing one")
+            return None
+        current = os.path.join(current, part)
+        if not stat.S_ISDIR(os.lstat(current).st_mode):
             raise ManifestError(f"{path}: a parent is not a plain directory")
     # Exact-name check: macOS file systems ignore case, so open() alone would
     # quietly treat readme.MD as README.md.
@@ -271,6 +277,9 @@ def selftest():
         expect("missing old", lambda: apply(out(rep("src/app.py", "nope", "x")), base), "0 times")
         expect("create existing", lambda: apply(out(new("README.md")), base), "already exists")
         expect("case collision", lambda: apply(out(new("readme.MD")), base), "only in case")
+        expect("folder case differs (replace)", lambda: apply(out(rep("SRC/app.py", "def f", "def h")), base),
+               "differs only in case")
+        expect("folder case differs (create)", lambda: apply(out(new("Src/new.py")), base), "differs only in case")
         expect("same file two cases", lambda: apply(out(new("a/X.py"), new("a/x.py")), base), "different case")
         for bad, why in [("../x", "dot"), ("/etc/passwd", "plain relative"), ("a//b", "empty"),
                          ("a\\b", "plain relative"), (".github/workflows/x.yml", "protected"),

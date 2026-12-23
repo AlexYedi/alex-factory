@@ -43,8 +43,11 @@ for f in "$SRC"/build-notes/*.md; do
   [ "$(wc -c <"$f")" -le 4096 ] || die "$(basename "$f") is over 4 KB"
   install -o root -g wheel -m 644 "$f" "$ROOT/etc/build-notes.new/$(basename "$f")"
 done
-rm -rf "$ROOT/etc/build-notes"
+# Swap in by rename: a build starting now sees the old set or the new one, except in the moment between two renames.
+rm -rf "$ROOT/etc/build-notes.old"
+[ -d "$ROOT/etc/build-notes" ] && mv "$ROOT/etc/build-notes" "$ROOT/etc/build-notes.old"
 mv "$ROOT/etc/build-notes.new" "$ROOT/etc/build-notes"
+rm -rf "$ROOT/etc/build-notes.old"
 # claude 2.1.35x ships as a signed app bundle whose signature covers its
 # Info.plist: a bare copy of the binary is killed at launch. Copy the whole
 # bundle and point a root-owned link at its executable. Older flat binaries are

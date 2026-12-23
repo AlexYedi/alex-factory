@@ -60,6 +60,8 @@ MAX_TURNS = 40
 QUOTA_WAIT = timedelta(hours=1)
 BUILDER_TIMEOUT_S = 50 * 60   # the wrapper's own limit is 45 min
 MAX_EDIT_DIFF = 200_000
+MAX_BRIEF = 20_000            # the wrapper refuses longer briefs
+MAX_RETRIES = 36              # ticks in a row a run may fail to move (~6 h) before it goes to needs_human
 
 # Per-repo settings. Changing one is a reviewed PR, like any other rule here.
 REPOS = {
@@ -75,6 +77,9 @@ REPOS = {
             ".claude/scripts/*_write*.py", ".claude/scripts/spine_boundary.py", ".claude/scripts/inbox_boundary.py",
             ".claude/scripts/output_checks.py", ".claude/scripts/vault.py", ".claude/scripts/*gate*",
             ".claude/scripts/lint_*", ".claude/scripts/check_*", ".claude/scripts/notion_*",
+            ".claude/scripts/test_*boundary*", ".claude/scripts/test_*pii*", ".claude/scripts/*boundary*",
+            ".claude/scripts/*auth*", ".claude/scripts/slack_*", ".claude/scripts/email_channel.py",
+            "**/*pii*", "**/*allowlist*", "**/*denylist*",
             "supabase/**", "**/*.sql", "ops/mini-runner/run-job.sh", "ops/mini-runner/*.plist",
         ],
     },
@@ -94,7 +99,7 @@ ALL_LABELS = [LABEL_TRIGGER, LABEL_CANCEL] + list(STATUS_LABELS.values())
 
 ACTIVE = ("claimed", "building", "quota_wait", "validated", "committed", "pushed", "pr_open")
 TERMINAL = ("done", "failed", "needs_human", "canceled")
-PRE_PUSH = ("claimed", "building", "quota_wait", "validated", "committed")
+PRE_PUSH = ("claimed", "building", "quota_wait", "validated")   # cancellable: no branch can exist yet
 
 AGENT_NAME = "alexyedi-agent"
 AGENT_EMAIL = "356495641+alexyedi-agent@users.noreply.github.com"
@@ -167,6 +172,8 @@ def check_brief(brief):
     if brief is None:
         return ("This issue has no `## Build brief` section, so the factory can't build it. Add one with three "
                 "lines, `Change:`, `Verify:` and `Where:`, then add `factory:build` again.")
+    if len(brief) > MAX_BRIEF:
+        return f"The build brief is over {MAX_BRIEF:,} characters. Shorten it, then add `factory:build` again."
     missing = [desc for _, pattern, desc in BRIEF_PARTS if not pattern.search(brief)]
     if not missing:
         return None
@@ -354,7 +361,7 @@ CREATE TABLE IF NOT EXISTS runs (
   title TEXT NOT NULL, brief TEXT, state TEXT NOT NULL, reason TEXT,
   label_acked INTEGER NOT NULL DEFAULT 0, base_sha TEXT, manifest TEXT, summary TEXT, stats TEXT,
   expected_sha TEXT, commit_date TEXT, branch TEXT, pr_number INTEGER, pr_url TEXT, retry_at TEXT,
-  outcome TEXT, edit_diff TEXT, final_checks TEXT, pr_commits INTEGER,
+  outcome TEXT, edit_diff TEXT, final_checks TEXT, pr_commits INTEGER, retries INTEGER NOT NULL DEFAULT 0, pending TEXT,
   notified TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts (
   run_id TEXT NOT NULL, n INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT,
@@ -459,6 +466,8 @@ def tree_entries(mirror, sha):
         if not rec:
             continue
         meta, _, path = rec.partition(b"\t")
+        if b"\n" in path:
+            raise ValueError("a path in the tree contains a newline")
         mode, kind, _ = meta.decode().split(" ")
         if kind == "blob" and mode in ("100644", "100755"):
             entries[path.decode("utf-8", "surrogateescape")] = mode
@@ -479,6 +488,8 @@ def export_tree(mirror, sha, dest):
     for path in paths:
         nl = batch.index(b"\n", pos)
         header = batch[pos:nl].split(b" ")
+        if len(header) != 3 or header[1] != b"blob":
+            raise ValueError(f"unexpected git output for {path!r}")
         size = int(header[2])
         data = batch[nl + 1:nl + 1 + size]
         pos = nl + 1 + size + 1
@@ -533,25 +544,61 @@ class Dispatcher:
         self.store.mark_notified(run["run_id"], kind)
 
     def finish(self, run, state, reason, issue=None, kind=None, body=None):
-        """Move a run to a terminal or waiting state, mirror the label, then post its one comment."""
-        self.store.update(run["run_id"], state=state, reason=reason)
-        run = self.store.run(run["run_id"])
-        issue = issue or self.linear.issue(run["issue_id"])
-        self.set_status(issue, state)
-        if kind:
-            self.notify(run, kind, body)
+        """Save the new state together with what Linear must be told, then tell it. If Linear fails, the
+        pending note stays and every tick retries it (flush_pending), terminal run or not; the step that
+        led here is never redone."""
+        self.store.update(run["run_id"], state=state, reason=reason,
+                          pending=json.dumps({"state": state, "kind": kind, "body": body}))
+        self.flush(self.store.run(run["run_id"]), issue)
         self.log(f"{run['issue_key']} {run['run_id']}: {state}" + (f" ({reason})" if reason else ""))
 
     # ---- tick
 
     def tick(self):
         self.load_labels()
+        self.flush_pending()
         for run in self.store.active():
-            try:
-                self.advance(run)
-            except Retry as exc:
-                self.log(f"{run['issue_key']} {run['run_id']}: retry next tick: {exc}")
+            self.guarded(run)
         self.pick_up()
+
+    def flush(self, run, issue=None):
+        note = json.loads(run["pending"])
+        issue = issue or self.linear.issue(run["issue_id"])
+        self.set_status(issue, note["state"])
+        if note["kind"]:
+            self.notify(run, note["kind"], note["body"])
+        self.store.update(run["run_id"], pending=None)
+
+    def flush_pending(self):
+        for run in self.store.db.execute("SELECT * FROM runs WHERE pending IS NOT NULL").fetchall():
+            try:
+                self.flush(run)
+            except Exception as exc:
+                self.log(f"{run['issue_key']} {run['run_id']}: Linear update pending: {type(exc).__name__}")
+
+    def guarded(self, run):
+        """Advance one run. Any failure is counted against that run only, so one bad run never stalls the
+        rest; a run stuck for MAX_RETRIES ticks in a row goes to needs_human."""
+        try:
+            self.advance(run)
+            if self.store.run(run["run_id"])["retries"]:
+                self.store.db.execute("UPDATE runs SET retries=0 WHERE run_id=?", (run["run_id"],))
+            return
+        except Retry as exc:
+            why = str(exc)
+        except Exception as exc:   # a bug or an odd tree: recorded, never fatal to the tick
+            why = f"{type(exc).__name__}: {str(exc)[:200]}"
+        self.store.db.execute("UPDATE runs SET retries=retries+1 WHERE run_id=?", (run["run_id"],))
+        row = self.store.run(run["run_id"])
+        self.log(f"{row['issue_key']} {row['run_id']}: retry {row['retries']} next tick: {why}")
+        if row["retries"] >= MAX_RETRIES and row["state"] not in TERMINAL:
+            try:
+                self.finish(row, "needs_human", f"stuck in {row['state']}: {why}"[:300], kind="stuck",
+                            body=f"Run `{row['run_id']}` has been stuck in `{row['state']}` for "
+                                 f"{MAX_RETRIES} ticks. Last error: {why}\n\nNothing more will be tried. "
+                                 "Check it with `factory_dispatch.py status`.")
+            except Exception as exc:
+                self.log(f"{row['issue_key']} {row['run_id']}: could not escalate: {type(exc).__name__}")
 
     def pick_up(self):
         for issue in self.linear.triggered(self.cfg["team"]):
@@ -559,6 +606,8 @@ class Dispatcher:
                 continue
             active = self.store.active_for(issue["id"])
             if active:
+                if not active["label_acked"]:
+                    continue   # still our own trigger: the run removes it
                 # Re-applied during a run: leave the label for later and say so once.
                 self.notify(active, "deferred", f"`factory:build` was added again while run `{active['run_id']}` is "
                             "still going. It's left in place and starts a new run when this one finishes.")
@@ -583,10 +632,7 @@ class Dispatcher:
                 self.brief_question(issue, run, question)
                 continue
             self.log(f"{issue['identifier']} {run_id}: claimed")
-            try:
-                self.advance(run)
-            except Retry as exc:
-                self.log(f"{issue['identifier']} {run_id}: retry next tick: {exc}")
+            self.guarded(run)
             if self.built_this_tick:
                 return
 
@@ -658,7 +704,14 @@ class Dispatcher:
         workspace = os.path.join(self.runs_root, run_id, str(n_counted))
         os.makedirs(os.path.dirname(workspace), mode=0o755, exist_ok=True)
         os.chmod(os.path.dirname(workspace), 0o755)
-        modes = export_tree(self.mirror, base, workspace)
+        try:
+            modes = export_tree(self.mirror, base, workspace)
+        except (OSError, ValueError) as exc:
+            self.finish(run, "needs_human", f"export failed: {exc}"[:300], kind="export",
+                        body=f"Run `{run_id}` stopped: the repo tree at `{base[:10]}` couldn't be exported "
+                             f"({exc}). No attempt was used.")
+            self.cleanup(run_id)
+            return False
         self.store.start_attempt(run_id, n)
         request = {"version": 2, "run_id": run_id, "attempt": n_counted, "issue_key": run["issue_key"],
                    "repo": self.repo_name, "title": run["title"], "brief": run["brief"],
@@ -673,6 +726,16 @@ class Dispatcher:
             self.store.update(run_id, retry_at=iso(now() + QUOTA_WAIT))
             self.finish(run, "quota_wait", "usage limit")
             return False
+        if status == "refused":
+            reason = str(result.get("reason"))[:300]
+            self.store.end_attempt(run_id, n, "refused", reason)
+            self.finish(run, "needs_human", "wrapper refused: " + reason, kind="wrapper",
+                        body=f"Run `{run_id}` stopped: the builder wrapper refused the request ({reason}). "
+                             "Retrying would fail the same way, so nothing more is tried.")
+            self.cleanup(run_id)
+            return False
+        if status == "ok" and not isinstance(result.get("output"), dict):
+            status, result = "error", {"reason": "builder result has no output"}
         if status != "ok":
             reason = str(result.get("reason") or status)[:300]
             self.store.end_attempt(run_id, n, "error", reason, usage)
@@ -710,6 +773,13 @@ class Dispatcher:
                 entries.append({"path": path, "mode": f["mode"], "type": "blob", "sha": None})
             else:
                 entries.append({"path": path, "mode": f["mode"], "type": "blob", "content": f["text"]})
+        try:
+            build_manifest.check_text(run["title"], "issue title")
+        except build_manifest.ManifestError as exc:
+            self.finish(run, "needs_human", str(exc), kind="title",
+                        body=f"Run `{run['run_id']}` stopped before publishing: {exc}. The title goes into the public "
+                             "commit and PR, so fix it, then add `factory:build` again.")
+            return False
         message = f"{run['issue_key']}: {run['title'][:200]}\n\nFactory-Run: {run['run_id']}\n"
         sha = self.gh.make_commit(run["base_sha"], self.gh.commit_tree(run["base_sha"]), entries, message,
                                   run["commit_date"])
@@ -719,9 +789,12 @@ class Dispatcher:
     def step_committed(self, run):
         current = self.gh.ref_sha(run["branch"])
         if current is None:
-            if not self.gh.create_ref(run["branch"], run["expected_sha"]):
-                return False   # raced into existence: look it up next tick
-            current = run["expected_sha"]
+            if self.gh.create_ref(run["branch"], run["expected_sha"]):
+                current = run["expected_sha"]
+            else:
+                current = self.gh.ref_sha(run["branch"])
+                if current is None:
+                    raise Retry("GitHub refused the ref and it still doesn't exist")
         if current != run["expected_sha"]:
             self.finish(run, "needs_human", f"branch {run['branch']} exists at a different commit", kind="ref",
                         body=f"Run `{run['run_id']}` stopped: branch `{run['branch']}` already points at another "
@@ -757,13 +830,20 @@ class Dispatcher:
             return False
         merged = bool(pr.get("merged_at"))
         head = pr["head"]["sha"]
-        diff = "" if head == run["expected_sha"] else self.gh.compare_diff(run["expected_sha"], head)
-        checks = self.gh.check_runs(head)
-        self.store.update(run["run_id"], state="done", outcome="merged" if merged else "closed",
-                          edit_diff=diff[:MAX_EDIT_DIFF], final_checks=json.dumps(checks),
-                          pr_commits=pr.get("commits"))
-        issue = self.linear.issue(run["issue_id"])
-        self.set_status(issue, "done")
+        diff = ""
+        if head != run["expected_sha"]:
+            try:
+                diff = self.gh.compare_diff(run["expected_sha"], head)
+            except Retry:
+                diff = None   # too large or gone: record that it differs, don't hold the run
+        try:
+            checks = json.dumps(self.gh.check_runs(head))
+        except Retry:
+            checks = None
+        self.store.update(run["run_id"], outcome="merged" if merged else "closed",
+                          edit_diff=diff[:MAX_EDIT_DIFF] if diff is not None else "(diff unavailable)",
+                          final_checks=checks, pr_commits=pr.get("commits"))
+        self.finish(self.store.run(run["run_id"]), "done", None)
         self.log(f"{run['issue_key']} {run['run_id']}: done ({'merged' if merged else 'closed'}, "
                  f"{'no edits' if not diff else str(diff.count(chr(10))) + ' diff lines'} after the builder)")
         return False
@@ -796,10 +876,10 @@ def sudo_builder(request):
         result = json.loads(proc.stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return {"status": "error", "reason": f"builder exit {proc.returncode}, no JSON"}
-    if proc.returncode != 0 and result.get("status") != "refused":
+    if proc.returncode != 0 and isinstance(result, dict) and result.get("status") != "refused":
         result = {"status": "error", "reason": f"builder exit {proc.returncode}"}
-    if result.get("status") == "refused":
-        return {"status": "error", "reason": "wrapper refused: " + str(result.get("reason"))[:200]}
+    if not isinstance(result, dict):
+        return {"status": "error", "reason": "builder output is not an object"}
     return result
 
 
@@ -1052,6 +1132,8 @@ def selftest():
                 return {"status": "error", "reason": "boom"}
             if mode == "busy":
                 return {"status": "busy", "reason": "lock"}
+            if mode == "refused":
+                return {"status": "refused", "reason": "brief missing or too long"}
             if mode == "cannot":
                 return {"status": "ok", "output": {"status": "cannot", "reason": "Which flag name?",
                                                    "summary": "", "edits": []}}
@@ -1233,6 +1315,75 @@ def selftest():
             check(f"crash at {op}: recovers with no duplicates", ok,
                   [(r["state"], store.attempts(r["run_id"])) for r in runs] + [len(gh.prs), len(gh.refs),
                                                                                len(lin.comments), lin.names("YED-10")])
+
+        # 9b. Linear fails while a run is finishing: the label and comment still arrive, nothing is rebuilt.
+        for mode in ("hostile", "error3", "merge"):
+            d, store, lin, gh = fresh("finish-" + mode)
+            lin.add("YED-12", good_brief)
+            if mode == "merge":
+                tick(d)
+                gh.prs[0].update(state="closed", merged_at="x")
+            outputs["next"] = "error" if mode == "error3" else ("hostile" if mode == "hostile" else None)
+            for _ in range(3 if mode == "error3" else 0):
+                tick(d)
+            # Linear refuses the terminal label once: the finishing write fails after the state is decided.
+            target = "L-" + {"hostile": "factory:needs-human", "error3": "factory:failed", "merge": ""}[mode]
+            orig_add, orig_rm, hit = lin.add_label, lin.remove_label, {"n": 0}
+            def failing_add(i, l, orig_add=orig_add, target=target, hit=hit):
+                if l == target and not hit["n"]:
+                    hit["n"] += 1
+                    raise Retry("502")
+                return orig_add(i, l)
+            def failing_rm(i, l, orig_rm=orig_rm, mode=mode, hit=hit):
+                if mode == "merge" and l == "L-factory:pr-open" and not hit["n"]:
+                    hit["n"] += 1
+                    raise Retry("502")
+                return orig_rm(i, l)
+            lin.add_label, lin.remove_label = failing_add, failing_rm
+            tick(d)
+            check(f"finish with Linear down ({mode}): the failure happened", hit["n"] == 1)
+            outputs["next"] = None
+            tick(d)
+            tick(d)
+            run = store.db.execute("SELECT * FROM runs").fetchone()
+            want = {"hostile": ("needs_human", ["factory:needs-human"]), "error3": ("failed", ["factory:failed"]),
+                    "merge": ("done", [])}[mode]
+            check(f"finish with Linear down ({mode}): label lands, nothing rebuilt",
+                  run["state"] == want[0] and lin.names("YED-12") == want[1] and run["pending"] is None
+                  and store.attempts(run["run_id"], False) <= 3,
+                  (run["state"], lin.names("YED-12"), run["pending"], store.attempts(run["run_id"], False)))
+
+        # 9c. One broken run doesn't stall the others, and a stuck run escalates.
+        d, store, lin, gh = fresh("stall")
+        lin.add("YED-13", good_brief)
+        lin.add("YED-14", good_brief)
+        boom = {"on": True}
+        orig_step = d.step_building
+        def flaky(run):
+            if run["issue_key"] == "YED-13" and boom["on"]:
+                raise KeyError("odd")
+            return orig_step(run)
+        d.step_building = flaky
+        for _ in range(3):
+            tick(d)
+        states = {r["issue_key"]: r["state"] for r in store.db.execute("SELECT * FROM runs")}
+        check("stall: other run still moves", states.get("YED-14") == "pr_open", states)
+        store.db.execute("UPDATE runs SET retries=? WHERE issue_key='YED-13'", (MAX_RETRIES - 1,))
+        tick(d)
+        r13 = store.db.execute("SELECT * FROM runs WHERE issue_key='YED-13'").fetchone()
+        check("stall: escalates to needs_human", r13["state"] == "needs_human"
+              and lin.names("YED-13") == ["factory:needs-human"], (r13["state"], lin.names("YED-13")))
+
+        # 9d. Wrapper refusal goes straight to needs_human; an over-long brief is asked about, not built.
+        d, store, lin, gh = fresh("refused")
+        lin.add("YED-15", good_brief)
+        outputs["next"] = "refused"
+        tick(d)
+        outputs["next"] = None
+        run = store.db.execute("SELECT * FROM runs").fetchone()
+        check("wrapper refusal: needs_human after one attempt", run["state"] == "needs_human"
+              and store.attempts(run["run_id"], False) == 1, run["state"])
+        check("long brief asks", "over 20,000" in (check_brief("Change: a\nVerify: b\nWhere: c\n" + "x" * MAX_BRIEF) or ""))
 
         # 10. Daily cap holds across a new Dispatcher on the same database.
         d, store, lin, gh = fresh("cap")
