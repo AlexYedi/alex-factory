@@ -153,6 +153,12 @@ Without a learning loop, build 50 would need as much back-and-forth as build 1. 
    - It's capped at 4 KB.
    - It changes only through a PR that Alex merges.
 
+**As built (dispatcher PR, 23 Dec):**
+- **Brief format.** The check is plain text matching, not a model: the `## Build brief` section needs a `Change:`, a `Verify:` and a `Where:` line (bold labels and `###` headings also count). A missing one gets one question naming it, and the run goes to `needs_human` without using an attempt.
+- **Edit diff.** When the PR closes, the dispatcher stores the diff from the builder's commit to the PR's final head (empty when merged as proposed), the final check conclusions and the PR's commit count.
+- **Build notes.** `factory/build-notes/esep.md`, installed to `/usr/local/factory/etc/build-notes/`. The request names the repo (request version 2); the wrapper refuses notes that aren't root-owned or are over 4 KB.
+- **ESEP's code folder.** ESEP keeps its code in `.claude/scripts/`, which the checker refused along with all of `.claude/`. Each repo's settings can now open named `.claude` folders; ESEP opens `.claude/scripts/**` only. Settings, hooks, agents, skills, commands, references and `.state` stay closed for every repo, and ESEP's privacy guards and data contracts stay denied inside the open folder.
+
 **After the pilot:**
 - **Revise loop**, YED-655: `factory:revise` plus Alex's Linear comment reruns the build. Feedback comes only from Linear, never from public PR comments.
 - **Weekly retro**, YED-656: an agent reads the week's runs and edit diffs, then proposes changes to the notes, the brief check and the limits as a PR. It also sends a Slack trend of Alex's active minutes per merged PR, edits per PR and rounds per issue.

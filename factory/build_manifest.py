@@ -28,6 +28,11 @@ MAX_PATH = 300
 
 # Any path component, case-folded. `.git` anywhere also covers nested repos.
 DENY_COMPONENTS = {".git", ".claude"}
+# A repo may open named code folders under .claude (ESEP keeps its scripts in
+# .claude/scripts/). Settings, hooks, agents, skills and commands stay closed:
+# they are instructions or config for later agents, not code CI tests.
+CLAUDE_NEVER = [".claude/settings*", ".claude/hooks/**", ".claude/agents/**", ".claude/skills/**",
+                ".claude/commands/**", ".claude/references/**", ".claude/.state/**"]
 # First component, case-folded.
 DENY_TOP = {".github"}
 # Last component (file name), case-folded, fnmatch.
@@ -55,7 +60,7 @@ class ManifestError(Exception):
     """The manifest is refused. The message is the reason shown to Alex."""
 
 
-def check_path(path, extra_deny=()):
+def check_path(path, extra_deny=(), allow_claude=()):
     """Return the path unchanged if it is safe to write, else raise ManifestError.
 
     Refuses instead of normalising: a path that is not already plain, relative,
@@ -71,11 +76,16 @@ def check_path(path, extra_deny=()):
     if any(p in ("", ".", "..") or p != p.strip() or p.endswith(".") for p in parts):
         raise ManifestError(f"path has an empty, dot or padded component: {path!r}")
     folded = [p.casefold() for p in parts]
-    if folded[0] in DENY_TOP or DENY_COMPONENTS.intersection(folded):
+    joined = "/".join(folded)
+    denied = DENY_COMPONENTS.intersection(folded)
+    if denied == {".claude"} and folded[0] == ".claude" and folded.count(".claude") == 1 \
+            and any(fnmatch.fnmatchcase(joined, pat.casefold()) for pat in allow_claude) \
+            and not any(fnmatch.fnmatchcase(joined, pat) for pat in CLAUDE_NEVER):
+        denied = set()
+    if folded[0] in DENY_TOP or denied:
         raise ManifestError(f"path is in a protected area: {path}")
     if any(fnmatch.fnmatchcase(folded[-1], pat) for pat in DENY_NAMES):
         raise ManifestError(f"path is a protected file: {path}")
-    joined = "/".join(folded)
     for pat in extra_deny:
         if fnmatch.fnmatchcase(joined, pat.casefold()):
             raise ManifestError(f"path matches the repo's protected pattern {pat}: {path}")
@@ -134,7 +144,7 @@ def read_base(base_dir, path):
         raise ManifestError(f"{path}: base file is not UTF-8 text")
 
 
-def apply(output, base_dir, extra_deny=()):
+def apply(output, base_dir, extra_deny=(), allow_claude=()):
     """Check the builder's structured output and return the change set.
 
     Returns {"summary": str, "files": {path: new_text or None for a delete},
@@ -157,7 +167,7 @@ def apply(output, base_dir, extra_deny=()):
     for i, edit in enumerate(edits):
         if not isinstance(edit, dict) or edit.get("op") not in OPS or set(edit) != OPS[edit["op"]]:
             raise ManifestError(f"edit {i}: not a well-formed replace, create or delete")
-        path = check_path(edit["path"], extra_deny)
+        path = check_path(edit["path"], extra_deny, allow_claude)
         if path not in base:
             base[path] = read_base(base_dir, path)
             if any(p != path and p.casefold() == path.casefold() for p in base):
@@ -271,6 +281,14 @@ def selftest():
                          ("cafe\u0301.py", "NFC"), ("a\u202eb.py", "plain relative"),
                          ("dir./x", "dot or padded"), (" a/x", "padded")]:
             expect(f"path {bad!r}", lambda bad=bad: apply(out(new(bad)), base), why)
+        sc = [".claude/scripts/**"]
+        expect("allowed .claude/scripts", lambda: apply(out(new(".claude/scripts/tool.py")), base, (), sc))
+        expect(".claude/scripts closed by default", lambda: apply(out(new(".claude/scripts/tool.py")), base), "protected")
+        expect(".claude/settings never", lambda: apply(out(new(".claude/settings.json")), base, (), [".claude/**"]), "protected")
+        expect(".claude/hooks never", lambda: apply(out(new(".claude/hooks/x.sh")), base, (), [".claude/**"]), "protected")
+        expect("nested .claude never", lambda: apply(out(new(".claude/scripts/.claude/x")), base, (), sc), "protected")
+        expect("allow still honours extra deny", lambda: apply(out(new(".claude/scripts/spine_client.py")), base,
+                                                                [".claude/scripts/spine_*"], sc), "protected pattern")
         expect("extra deny", lambda: apply(out(new("privacy/guard.py")), base, ["privacy/**"]), "protected pattern")
         expect("symlink file", lambda: apply(out(rep("link.txt", "localhost", "x")), base), "plain file")
         expect("symlink dir", lambda: apply(out(new("linkdir/x.txt")), base), "not a plain directory")
