@@ -5,8 +5,8 @@
 #   sudo bash factory/builder/install.sh
 #
 # What it does, and nothing else:
-#   1. /usr/local/factory/{bin,etc,libexec}, root-owned: the wrapper, its settings
-#      and a pinned copy of Alex's current claude, its whole app bundle when it
+#   1. /usr/local/factory/{bin,etc,libexec}, root-owned: the wrapper, its settings,
+#      the repo build notes and a pinned copy of Alex's current claude, its whole app bundle when it
 #      ships as one (re-run to update it). The pinned claude must start.
 #   2. ~claugemdex becomes root:staff 750. runs/ is Alex's (exports, readable by
 #      the builder); work/ is the builder's own scratch (700).
@@ -35,6 +35,19 @@ echo "install: from $SRC at $(git -C "$SRC/.." rev-parse --short HEAD)"
 install -d -o root -g wheel -m 755 "$ROOT" "$ROOT/bin" "$ROOT/etc" "$ROOT/libexec"
 install -o root -g wheel -m 755 "$SRC/factory_build.py" "$ROOT/bin/factory-build"
 install -o root -g wheel -m 644 "$SRC/builder/builder-settings.json" "$ROOT/etc/builder-settings.json"
+# Build notes (design §6): one file per repo, at most 4 KB, added to the builder's prompt. Replaced as a set.
+rm -rf "$ROOT/etc/build-notes.new"
+install -d -o root -g wheel -m 755 "$ROOT/etc/build-notes.new"
+for f in "$SRC"/build-notes/*.md; do
+  [ -e "$f" ] || continue
+  [ "$(wc -c <"$f")" -le 4096 ] || die "$(basename "$f") is over 4 KB"
+  install -o root -g wheel -m 644 "$f" "$ROOT/etc/build-notes.new/$(basename "$f")"
+done
+# Swap in by rename: a build starting now sees the old set or the new one, except in the moment between two renames.
+rm -rf "$ROOT/etc/build-notes.old"
+[ -d "$ROOT/etc/build-notes" ] && mv "$ROOT/etc/build-notes" "$ROOT/etc/build-notes.old"
+mv "$ROOT/etc/build-notes.new" "$ROOT/etc/build-notes"
+rm -rf "$ROOT/etc/build-notes.old"
 # claude 2.1.35x ships as a signed app bundle whose signature covers its
 # Info.plist: a bare copy of the binary is killed at launch. Copy the whole
 # bundle and point a root-owned link at its executable. Older flat binaries are

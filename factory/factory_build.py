@@ -32,6 +32,7 @@ BUILDER_USER = "claugemdex"
 FACTORY_ROOT = "/usr/local/factory"
 CLAUDE_BIN = FACTORY_ROOT + "/libexec/claude"
 SETTINGS = FACTORY_ROOT + "/etc/builder-settings.json"
+NOTES_DIR = FACTORY_ROOT + "/etc/build-notes"   # <repo>.md, installed from alex-factory by PR only
 RUNS_ROOT = "/Users/claugemdex/runs"   # exports, written by the dispatcher, read-only here
 WORK_ROOT = "/Users/claugemdex/work"   # the builder's own scratch: config, tmp, lock
 
@@ -41,7 +42,9 @@ TIMEOUT_S = 45 * 60
 TOOLS = "Read,Glob,Grep"
 RUN_ID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")   # ULID
 ISSUE = re.compile(r"^[A-Z]{2,10}-[0-9]{1,6}$")
-REQUEST_KEYS = {"version", "run_id", "attempt", "issue_key", "title", "brief", "claude_token", "max_turns"}
+REPO = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+MAX_NOTES = 4096
+REQUEST_KEYS = {"version", "run_id", "attempt", "issue_key", "repo", "title", "brief", "claude_token", "max_turns"}
 
 # What the model must return. build_manifest.py enforces the real limits.
 EDITS_SCHEMA = {
@@ -94,8 +97,9 @@ class Refused(Exception):
 class Paths:
     """Install paths. Only the selftest swaps them; nothing reads them from the environment."""
     def __init__(self, claude=CLAUDE_BIN, settings=SETTINGS, runs=RUNS_ROOT, work=WORK_ROOT,
-                 check_install=True, timeout=TIMEOUT_S):
+                 check_install=True, timeout=TIMEOUT_S, notes=NOTES_DIR):
         self.claude, self.settings, self.runs, self.work = claude, settings, runs, work
+        self.notes = notes
         self.check_install, self.timeout = check_install, timeout
 
 
@@ -122,7 +126,7 @@ def read_request(stream):
         raise Refused(2, "request is not JSON")
     if not isinstance(req, dict) or set(req) != REQUEST_KEYS:
         raise Refused(2, "request keys are wrong")
-    if req["version"] != 1:
+    if req["version"] != 2:
         raise Refused(2, "unknown request version")
     if not isinstance(req["run_id"], str) or not RUN_ID.match(req["run_id"]):
         raise Refused(2, "run_id is not a ULID")
@@ -130,6 +134,8 @@ def read_request(stream):
         raise Refused(2, "attempt out of range")
     if not isinstance(req["issue_key"], str) or not ISSUE.match(req["issue_key"]):
         raise Refused(2, "issue_key malformed")
+    if not isinstance(req["repo"], str) or not REPO.match(req["repo"]):
+        raise Refused(2, "repo malformed")
     if type(req["max_turns"]) is not int or not 1 <= req["max_turns"] <= 80:
         raise Refused(2, "max_turns out of range")
     for key, limit in (("title", 300), ("brief", 20000), ("claude_token", 500)):
@@ -155,12 +161,35 @@ def workspace_for(paths, req):
     return path
 
 
-def prompt_for(req):
-    return (RULES + "\n\n<issue>" + req["issue_key"] + "</issue>\n<issue_title>\n" + req["title"]
+def read_notes(paths, repo):
+    """The repo's build notes, or "" if it has none. Root-owned, at most 4 KB, changed only by a merged PR."""
+    path = os.path.join(paths.notes, repo + ".md")
+    if not os.path.lexists(path):
+        return ""
+    if paths.check_install:
+        root_owned(path)
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise Refused(3, "build notes are not a plain file")
+    with open(path, "rb") as f:
+        data = f.read(MAX_NOTES + 1)
+    if len(data) > MAX_NOTES:
+        raise Refused(3, f"build notes over {MAX_NOTES} bytes")
+    try:
+        return data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise Refused(3, "build notes are not UTF-8")
+
+
+def prompt_for(req, notes=""):
+    head = RULES
+    if notes:
+        head += ("\n\nNotes on this repository from its owner (conventions earlier builds got wrong):\n<build_notes>\n"
+                 + notes + "\n</build_notes>")
+    return (head + "\n\n<issue>" + req["issue_key"] + "</issue>\n<issue_title>\n" + req["title"]
             + "\n</issue_title>\n<build_brief>\n" + req["brief"] + "\n</build_brief>\n")
 
 
-def run_agent(paths, req, workspace, attempt_dir):
+def run_agent(paths, req, workspace, attempt_dir, notes=""):
     config, tmp = os.path.join(attempt_dir, "config"), os.path.join(attempt_dir, "tmp")
     os.makedirs(config, mode=0o700)
     os.makedirs(tmp, mode=0o700)
@@ -185,7 +214,7 @@ def run_agent(paths, req, workspace, attempt_dir):
     proc = subprocess.Popen(argv, cwd=workspace, env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
-        out, err = proc.communicate(prompt_for(req).encode("utf-8"), timeout=paths.timeout)
+        out, err = proc.communicate(prompt_for(req, notes).encode("utf-8"), timeout=paths.timeout)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.communicate()
@@ -238,6 +267,7 @@ def build(paths, stdin):
             root_owned(path)
     req = read_request(stdin)
     workspace = workspace_for(paths, req)
+    notes = read_notes(paths, req["repo"])
     os.umask(0o077)
     lock = open(os.path.join(paths.work, ".lock"), "a")
     try:
@@ -248,7 +278,7 @@ def build(paths, stdin):
     try:
         shutil.rmtree(attempt_dir, ignore_errors=True)   # never reuse a half-written attempt
         os.makedirs(attempt_dir, mode=0o700)
-        result = run_agent(paths, req, workspace, attempt_dir)
+        result = run_agent(paths, req, workspace, attempt_dir, notes)
     finally:
         shutil.rmtree(attempt_dir, ignore_errors=True)
         lock.close()
@@ -279,6 +309,8 @@ mode = open(os.path.join(os.path.dirname(__file__), "mode")).read().strip()
 assert "CLAUDE_CODE_OAUTH_TOKEN" in os.environ and "SECRET_FROM_PARENT" not in os.environ
 assert "--restricted" in sys.argv and sys.argv[sys.argv.index("--tools") + 1] == "Read,Glob,Grep"
 assert "tok-123" not in " ".join(sys.argv) and "Add a test" not in " ".join(sys.argv)
+if mode == "notes":
+    assert "<build_notes>\nUse stdlib only." in prompt, prompt[-500:]
 if mode == "sleep":
     time.sleep(30)
 if mode == "quota":
@@ -313,13 +345,15 @@ def selftest():
         with open(fake, "w") as f:
             f.write(FAKE_CLAUDE)
         os.chmod(fake, 0o755)
+        notes_dir = os.path.join(root, "notes")
+        os.makedirs(notes_dir)
         paths = Paths(claude=fake, settings=os.path.join(bin_dir, "settings.json"), runs=runs,
-                      work=work, check_install=False, timeout=3)
+                      work=work, check_install=False, timeout=3, notes=notes_dir)
         run_id = "01JF0000000000000000000000"
         os.makedirs(os.path.join(runs, run_id, "1"))
 
         def request(**over):
-            req = {"version": 1, "run_id": run_id, "attempt": 1, "issue_key": "YED-1",
+            req = {"version": 2, "run_id": run_id, "attempt": 1, "issue_key": "YED-1", "repo": "esep",
                    "title": "Add a test", "brief": "Add a test for x.", "claude_token": "tok-123",
                    "max_turns": 10}
             req.update(over)
@@ -341,6 +375,15 @@ def selftest():
         check("attempt dir removed", os.listdir(work) == [".lock"], os.listdir(work))
         code, res = run(argv=["--anything"])
         check("arguments refused", code == 2 and res["status"] == "refused")
+        with open(os.path.join(notes_dir, "esep.md"), "w") as f:
+            f.write("Use stdlib only.\n")
+        code, res = run("notes")
+        check("build notes reach the prompt", code == 0 and res["status"] == "ok", res)
+        with open(os.path.join(notes_dir, "esep.md"), "w") as f:
+            f.write("x" * (MAX_NOTES + 1))
+        code, res = run()
+        check("oversized notes refused", code == 3, res)
+        os.remove(os.path.join(notes_dir, "esep.md"))
         code, res = run("quota")
         check("quota", res["status"] == "quota", res)
         code, res = run("garbage")
@@ -348,7 +391,8 @@ def selftest():
         code, res = run("sleep")
         check("timeout", res["status"] == "error" and "timed out" in res["reason"], res)
         for name, body in [("bad run_id", request(run_id="../../etc")), ("extra key", request(x=1)),
-                           ("attempt 4", request(attempt=4)), ("bool attempt", request(attempt=True)),
+                           ("attempt 4", request(attempt=4)), ("old version", request(version=1)),
+                           ("bad repo", request(repo="../x")), ("bool attempt", request(attempt=True)),
                            ("not json", b"{"), ("huge", b" " * (MAX_REQUEST + 1)),
                            ("missing workspace", request(attempt=2)), ("empty brief", request(brief=" "))]:
             code, res = run(body=body)
