@@ -199,6 +199,19 @@ Without a learning loop, build 50 would need as much back-and-forth as build 1. 
    - **Crash tests.** A crash is injected before and after every external write.
 3. **The dispatch job keeps working after `authrestart`.**
 
+### Gate 2: how to run
+
+On the mini, as `sameoldexpressions`, from the alex-factory checkout that `install.sh` installed:
+
+```
+/usr/bin/python3 factory/conformance.py run
+```
+
+- Six cases (hooks, mcp, skill, fsmonitor, reads, positive), one real `claude` run each on the builder token, through the real sudo line and wrapper. `run hooks reads` reruns only the named cases.
+- One line per case, PASS or FAIL with evidence; exit 1 if any case fails, 2 if the install or token is missing.
+- `python3 factory/conformance.py --selftest` proves the checks offline with fake builders, including ones that do fire a canary or leak a file.
+- Crash tests are `factory_dispatch.py --selftest`, section 9. The top of `conformance.py` lists which external writes it covers and which it doesn't.
+
 ## The one-time setup Alex runs (needs sudo)
 
 The exact commands come in the wrapper PR, so you install code you've already reviewed. In outline:
