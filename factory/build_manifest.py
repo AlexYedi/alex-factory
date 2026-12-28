@@ -38,7 +38,7 @@ DENY_TOP = {".github"}
 # Last component (file name), case-folded, fnmatch.
 DENY_NAMES = ["claude.md", "claude.local.md", ".mcp.json", ".gitattributes", ".gitmodules",
               ".gitignore", ".env", ".env.*", "*.pem", "*.key", "*.p12", "id_rsa*", "id_ed25519*",
-              ".npmrc", ".netrc", ".pypirc"]
+              ".npmrc", ".netrc", ".pypirc", ".gitleaks.toml", ".gitleaksignore"]   # scanner config: read from head by secret-scan
 # Trojan-source controls and other invisible formatting are never valid in source.
 HIDDEN = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SECRETS = [
@@ -286,7 +286,7 @@ def selftest():
                          (".GitHub/x", "protected"), ("sub/.Git/config", "protected"),
                          (".claude/settings.json", "protected"), ("docs/CLAUDE.md", "protected file"),
                          (".mcp.json", "protected file"), (".gitattributes", "protected file"),
-                         ("config/.env.local", "protected file"), ("certs/k.PEM", "protected file"),
+                         ("config/.env.local", "protected file"), ("certs/k.PEM", "protected file"), (".gitleaks.toml", "protected file"), ("sub/.GitleaksIgnore", "protected file"),
                          ("cafe\u0301.py", "NFC"), ("a\u202eb.py", "plain relative"),
                          ("dir./x", "dot or padded"), (" a/x", "padded")]:
             expect(f"path {bad!r}", lambda bad=bad: apply(out(new(bad)), base), why)

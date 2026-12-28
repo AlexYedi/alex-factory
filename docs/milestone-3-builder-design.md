@@ -131,6 +131,13 @@ Every transition updates the issue's status label (`factory:building`, `factory:
 - **Daily Slack DM, 05:30:** the same content, sent by the ESEP bot, plus `sweeps/factory-<date>.json`. Slack is the push channel for when no session is open. The session block is the pull channel. Both read the same data.
 - **Heartbeat.** The mini writes a timestamp somewhere outside it on every dispatcher tick. A cloud check alerts on Slack when it's more than 2 hours old. That covers power cuts, FileVault waits and crashed launchd jobs.
 
+**As built (28 Dec):**
+- **Heartbeat writer.** `factory_dispatch.py tick` rewrites the body of one GitHub issue in ESEP (`REPOS["esep"]["heartbeat_issue"]`) with a JSON block: time, host, STOP state, open runs by state, attempts today and the code SHA. It writes at most every 25 min. It runs first in every tick, before anything that can fail, and also when STOP is set. A failed write is logged and never fails the tick. With no issue number set, the heartbeat is off.
+- **Cloud check.** ESEP's `.github/workflows/mini-heartbeat.yml` runs hourly with `ops/mini-runner/heartbeat_check.py`. It sends a Slack DM through the existing `SLACK_WEBHOOK_URL` secret when the heartbeat is over 2 h old, then once a day while it stays down. It is stateless, like the cloud gate-watch.
+- **Status block.** `factory/factory_report.py hook` reads Linear (with `LINEAR_API_KEY` from the environment, else esep-private, else the runner `.env`) and the heartbeat issue over public GitHub. It prints `systemMessage`, so you see it, and `additionalContext`, so the session knows it too. It exits 0 always and has about 4 s of network timeouts. A healthy factory prints one 🟢 line.
+- **Daily DM.** `factory_report.py digest --out .claude/.state/sweeps/factory-<date>.json` runs at 05:30 from run-job.sh (`factory-digest`). It sends the same report plus the last 24 h from runs.sqlite. It uses the runner's `SLACK_WEBHOOK_URL`, the same channel gate-watch uses, rather than the ESEP bot token: one less credential in this path.
+- **Branch cleanup.** When a PR closes, the dispatcher deletes its `factory/` branch if the PR was merged, or if it was closed with no commits after the builder's. It deletes only while the branch still points at the PR head, so a person's later work is never removed.
+
 ### 5. FileVault test
 
 `sudo fdesetup authrestart` while a run is in progress. Then check three things: the dispatch job restarts without a login (which tells us whether it's a LaunchDaemon or a LaunchAgent question), the run recovers through §3, and no duplicate appears. An unplanned power cut needs someone at the mini, and the heartbeat is how it gets noticed.
