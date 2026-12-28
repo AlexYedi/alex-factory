@@ -85,7 +85,7 @@ REPOS = {
             "supabase/**", "**/*.sql", "ops/mini-runner/run-job.sh", "ops/mini-runner/*.plist",
         ],
         # The GitHub issue whose body the mini rewrites as its heartbeat (design §4). None = heartbeat off.
-        "heartbeat_issue": None,
+        "heartbeat_issue": 541,
     },
 }
 DEFAULT_REPO = "esep"
