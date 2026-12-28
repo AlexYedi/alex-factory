@@ -38,6 +38,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -62,6 +63,7 @@ BUILDER_TIMEOUT_S = 50 * 60   # the wrapper's own limit is 45 min
 MAX_EDIT_DIFF = 200_000
 MAX_BRIEF = 20_000            # the wrapper refuses longer briefs
 MAX_RETRIES = 36              # ticks in a row a run may fail to move (~6 h) before it goes to needs_human
+HEARTBEAT_EVERY = timedelta(minutes=25)   # the cloud check alerts at 2 h; one edit per ~30 min is plenty
 
 # Per-repo settings. Changing one is a reviewed PR, like any other rule here.
 REPOS = {
@@ -82,6 +84,8 @@ REPOS = {
             "**/*pii*", "**/*allowlist*", "**/*denylist*",
             "supabase/**", "**/*.sql", "ops/mini-runner/run-job.sh", "ops/mini-runner/*.plist",
         ],
+        # The GitHub issue whose body the mini rewrites as its heartbeat (design §4). None = heartbeat off.
+        "heartbeat_issue": None,
     },
 }
 DEFAULT_REPO = "esep"
@@ -250,6 +254,18 @@ class GitHub:
         if code == 422:
             return False
         raise Retry(f"GitHub create ref: HTTP {code}")
+
+    def delete_ref(self, branch):
+        """Delete a branch. Already gone (404/422) counts as done, so a redo after a crash is harmless."""
+        code, _ = self._call("DELETE", f"/git/refs/heads/{branch}", ok=(204,))
+        if code in (204, 404, 422):
+            return
+        raise Retry(f"GitHub delete ref {branch}: HTTP {code}")
+
+    def set_issue_body(self, number, body):
+        code, _ = self._call("PATCH", f"/issues/{number}", {"body": body})
+        if code != 200:
+            raise Retry(f"GitHub issue #{number} edit: HTTP {code}")
 
     def find_pr(self, branch):
         owner = self.repo.split("/")[0]
@@ -843,12 +859,23 @@ class Dispatcher:
         self.store.update(run["run_id"], outcome="merged" if merged else "closed",
                           edit_diff=diff[:MAX_EDIT_DIFF] if diff is not None else "(diff unavailable)",
                           final_checks=checks, pr_commits=pr.get("commits"))
+        self.delete_branch(run, merged, head)
         self.finish(self.store.run(run["run_id"]), "done", None)
         self.log(f"{run['issue_key']} {run['run_id']}: done ({'merged' if merged else 'closed'}, "
                  f"{'no edits' if not diff else str(diff.count(chr(10))) + ' diff lines'} after the builder)")
         return False
 
     # ---- helpers
+
+    def delete_branch(self, run, merged, head):
+        """Remove the factory's branch once its PR is closed. Merged: the work is in main. Closed unmerged: only
+        if nobody added commits after the builder's (head == expected_sha), so a person's edits are never lost.
+        Only when the branch still points at the PR's head; a later push to it means someone is using it."""
+        if not (merged or head == run["expected_sha"]):
+            self.log(f"{run['issue_key']} {run['run_id']}: branch kept (closed with commits after the builder's)")
+            return
+        if self.gh.ref_sha(run["branch"]) == head:
+            self.gh.delete_ref(run["branch"])
 
     def failure_text(self, run_id, kind):
         rows = self.store.db.execute("SELECT n, outcome, reason FROM attempts WHERE run_id=? ORDER BY n",
@@ -904,6 +931,57 @@ def load_secrets():
     return found
 
 
+def heartbeat_body(payload):
+    return ("Heartbeat for the factory dispatcher on the Mac mini (YED-564). The mini rewrites this body about "
+            "every 30 minutes, and `.github/workflows/mini-heartbeat.yml` alerts on Slack when it goes more than "
+            "2 hours without an update. Please don't edit or close this issue.\n\n```json\n"
+            + json.dumps(payload, sort_keys=True) + "\n```\n")
+
+
+def heartbeat(gh, issue_no, fdir, payload, at=None, log=print):
+    """Rewrite the heartbeat issue, at most once per HEARTBEAT_EVERY. Never raises: a missed heartbeat is what
+    the cloud check is for, and it must never stop a tick."""
+    at = at or now()
+    if not issue_no:
+        return False
+    path = os.path.join(fdir, "heartbeat.json")
+    try:
+        with open(path) as f:
+            last = datetime.fromisoformat(json.load(f)["sent_at"].replace("Z", "+00:00"))
+        if at - last < HEARTBEAT_EVERY:
+            return False
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        gh.set_issue_body(issue_no, heartbeat_body(dict(payload, at=iso(at))))
+    except Exception as exc:
+        log(f"factory-dispatch: heartbeat not sent: {type(exc).__name__}: {str(exc)[:120]}")
+        return False
+    with open(path, "w") as f:
+        json.dump({"sent_at": iso(at)}, f)
+    return True
+
+
+def heartbeat_payload(store_path, stopped):
+    out = {"host": socket.gethostname().split(".")[0], "stopped": stopped, "open": {}, "attempts_today": 0}
+    try:
+        code_dir = os.path.dirname(os.path.abspath(__file__))
+        out["code"] = subprocess.run(["git", "-C", code_dir, "rev-parse", "--short", "HEAD"], capture_output=True,
+                                     text=True, timeout=10).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        out["code"] = None
+    if os.path.exists(store_path):
+        try:
+            store = Store(store_path)
+            for r in store.db.execute("SELECT state, COUNT(*) n FROM runs WHERE state NOT IN ('done','canceled') "
+                                      "GROUP BY state").fetchall():
+                out["open"][r["state"]] = r["n"]
+            out["attempts_today"] = store.started_today()
+        except sqlite3.Error:
+            pass
+    return out
+
+
 def cmd_tick():
     fdir = factory_dir()
     lock = open(os.path.join(fdir, "dispatch.lock"), "a")
@@ -912,13 +990,19 @@ def cmd_tick():
     except BlockingIOError:
         print("factory-dispatch: another tick is running")
         return 0
+    stopped = os.path.exists(os.path.join(fdir, "STOP"))
     with open(os.path.join(fdir, "last-tick.json"), "w") as f:
-        json.dump({"at": iso(now()), "stopped": os.path.exists(os.path.join(fdir, "STOP"))}, f)
-    if os.path.exists(os.path.join(fdir, "STOP")):
+        json.dump({"at": iso(now()), "stopped": stopped}, f)
+    # Heartbeat first, before anything that can fail, and even when stopped: it says the mini and launchd are alive.
+    cfg = REPOS[DEFAULT_REPO]
+    hb_token = read_env_file(os.path.join(PRIVATE, "factory-builder.env"), ("FACTORY_GH_TOKEN",)).get("FACTORY_GH_TOKEN")
+    if hb_token:
+        heartbeat(GitHub(cfg["github"], hb_token), cfg.get("heartbeat_issue"), fdir,
+                  heartbeat_payload(os.path.join(fdir, "runs.sqlite"), stopped))
+    if stopped:
         print("factory-dispatch: STOP file present; doing nothing")
         return 0
     keys = load_secrets()
-    cfg = REPOS[DEFAULT_REPO]
     d = Dispatcher(Store(os.path.join(fdir, "runs.sqlite")), GitHub(cfg["github"], keys["FACTORY_GH_TOKEN"]),
                    Linear(keys["LINEAR_API_KEY"]), sudo_builder, cfg, DEFAULT_REPO,
                    keys["CLAUDE_CODE_OAUTH_TOKEN"], RUNS_ROOT, os.path.join(fdir, "mirror-" + DEFAULT_REPO + ".git"))
@@ -1048,6 +1132,15 @@ class FakeGitHub:
         self._maybe_fail("create_ref_after")
         return True
 
+    def delete_ref(self, branch):
+        self._maybe_fail("delete_ref")
+        self.refs.pop(branch, None)
+        self.deleted = getattr(self, "deleted", 0) + 1
+
+    def set_issue_body(self, number, body):
+        self._maybe_fail("issue_body")
+        self.issue_bodies = getattr(self, "issue_bodies", []) + [(number, body)]
+
     def find_pr(self, branch):
         return next((p for p in self.prs if p["head"]["ref"] == branch), None)
 
@@ -1176,11 +1269,59 @@ def selftest():
               and len(store.db.execute("SELECT * FROM runs").fetchall()) == 1)
         gh.prs[0].update(state="closed", merged_at="2026-12-23T00:00:00Z", head={"ref": run["branch"],
                                                                                "sha": "alexsha"}, commits=2)
+        gh.refs[run["branch"]] = "alexsha"   # Alex's edit was pushed to the branch, then merged
         tick(d)
         run = store.run(run["run_id"])
         check("happy: done, merged, edit diff captured", run["state"] == "done" and run["outcome"] == "merged"
               and "alex's fix" in run["edit_diff"] and run["pr_commits"] == 2, dict(run))
         check("happy: labels cleared", lin.names("YED-1") == [], lin.names("YED-1"))
+        check("happy: merged branch deleted", run["branch"] not in gh.refs, gh.refs)
+
+        # 1b. Branch cleanup on close.
+        for mode in ("closed-clean", "closed-edited", "pushed-after", "crash"):
+            d, store, lin, gh = fresh("branch-" + mode)
+            lin.add("YED-15", good_brief)
+            tick(d)
+            r = store.db.execute("SELECT * FROM runs WHERE issue_key='YED-15'").fetchone()
+            head = r["expected_sha"] if mode in ("closed-clean", "crash", "pushed-after") else "humansha"
+            gh.refs[r["branch"]] = head if mode != "pushed-after" else "latersha"
+            gh.prs[0].update(state="closed", head={"ref": r["branch"], "sha": head})
+            if mode == "crash":
+                gh.fail_next = "delete_ref"
+                try:
+                    tick(d)
+                except Crash:
+                    pass
+                check("branch crash: run not finished yet", store.run(r["run_id"])["state"] == "pr_open",
+                      store.run(r["run_id"])["state"])
+            tick(d)
+            r = store.run(r["run_id"])
+            gone = r["branch"] not in gh.refs
+            want = {"closed-clean": True, "closed-edited": False, "pushed-after": False, "crash": True}[mode]
+            check(f"branch {mode}: {'deleted' if want else 'kept'}", gone == want and r["state"] == "done",
+                  (gone, r["state"]))
+
+        # 1c. Heartbeat: throttled, never raises, off without an issue number.
+        hb_dir = tempfile.mkdtemp()
+        hgh = FakeGitHub("b" * 40)
+        t0 = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+        logs = []
+        check("heartbeat: off without issue", heartbeat(hgh, None, hb_dir, {}, t0, logs.append) is False
+              and not getattr(hgh, "issue_bodies", []))
+        check("heartbeat: first send", heartbeat(hgh, 7, hb_dir, {"stopped": False}, t0, logs.append) is True)
+        check("heartbeat: throttled", heartbeat(hgh, 7, hb_dir, {}, t0 + timedelta(minutes=10), logs.append) is False)
+        check("heartbeat: sends after 25 min",
+              heartbeat(hgh, 7, hb_dir, {}, t0 + timedelta(minutes=26), logs.append) is True)
+        body = hgh.issue_bodies[0][1]
+        blob = json.loads(body.split("```json\n", 1)[1].split("\n```", 1)[0])
+        check("heartbeat: body has time + payload", blob.get("at") == iso(t0) and blob.get("stopped") is False, blob)
+        hgh.fail_next = "issue_body"
+        check("heartbeat: failure logged, not raised",
+              heartbeat(hgh, 7, hb_dir, {}, t0 + timedelta(hours=2), logs.append) is False
+              and any("heartbeat not sent" in m for m in logs), logs)
+        check("heartbeat: retried next tick after a failure",
+              heartbeat(hgh, 7, hb_dir, {}, t0 + timedelta(hours=2, minutes=10), logs.append) is True)
+        shutil.rmtree(hb_dir, ignore_errors=True)
 
         # 2. Brief check: no attempt, one question, trigger consumed.
         d, store, lin, gh = fresh("brief")
