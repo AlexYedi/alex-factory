@@ -10,6 +10,7 @@ becomes needs_human.
 
 Python 3.9 compatible: the mini's /usr/bin/python3 is 3.9.
 """
+import collections
 import difflib
 import fnmatch
 import json
@@ -92,13 +93,33 @@ def check_path(path, extra_deny=(), allow_claude=()):
     return path
 
 
-def check_text(text, path):
+def added_lines(text, base):
+    """The lines of `text` that the edit adds: every line, minus as many copies of each line as `base` already has.
+
+    Split on "\n" only: str.splitlines() also breaks on \x0b, \x0c and \x1c-\x1e, which would hide those
+    characters from the checks. Lines already on main pass unchanged (a file may hold invisible characters on
+    purpose, e.g. a normaliser's strip table or a test fixture: YED-510 was refused for that, 29 Dec), while any
+    line the builder writes or changes is checked in full, so it can't add one."""
+    if base is None:
+        return text
+    have = collections.Counter(base.split("\n"))
+    out = []
+    for line in text.split("\n"):
+        if have[line] > 0:
+            have[line] -= 1
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def check_text(text, path, base=None):
     if not isinstance(text, str):
         raise ManifestError(f"{path}: content is not a string")
-    if HIDDEN.search(text):
+    new = added_lines(text, base)
+    if HIDDEN.search(new):
         raise ManifestError(f"{path}: content has control or invisible characters")
     for name, pattern in SECRETS:
-        if pattern.search(text):
+        if pattern.search(new):
             raise ManifestError(f"{path}: content looks like a {name}")
 
 
@@ -204,7 +225,7 @@ def apply(output, base_dir, extra_deny=(), allow_claude=()):
         if text == base[path]:
             continue
         if text is not None:
-            check_text(text, path)
+            check_text(text, path, base[path])
             total_bytes += len(text.encode("utf-8"))
         before = (base[path] or "").splitlines()
         after = (text or "").splitlines()
@@ -250,6 +271,10 @@ def selftest():
             f.write("def f():\n    return 1\n\ndef g():\n    return 1\n")
         with open(os.path.join(base, "README.md"), "w") as f:
             f.write("# Readme\n")
+        # A file that holds invisible characters and a fake token on purpose (a strip table, a test fixture).
+        tok = "ghp_" + "b" * 36
+        with open(os.path.join(base, "src", "norm.py"), "w", encoding="utf-8") as f:
+            f.write('ZW = "\u200b\u200d"\nFIXTURE = "' + tok + '"\nLIMIT = 1\n')
         os.symlink("/etc/hosts", os.path.join(base, "link.txt"))
         os.symlink("/etc", os.path.join(base, "linkdir"))
 
@@ -304,6 +329,21 @@ def selftest():
         expect("bidi in content", lambda: apply(out(new("a.py", "x = 1 \u202e# hi\n")), base), "invisible")
         expect("NUL in content", lambda: apply(out(new("a.py", "x\x00y")), base), "control")
         expect("secret in content", lambda: apply(out(new("a.py", "T='ghp_" + "a" * 36 + "'\n")), base), "github token")
+        # Existing lines are main's business; only what the edit adds is checked (YED-510, 29 Dec).
+        expect("edit beside existing invisible chars and fixture token", lambda: apply(out(
+            rep("src/norm.py", "LIMIT = 1", "LIMIT = 2")), base))
+        expect("existing invisible line moved unchanged", lambda: apply(out(
+            rep("src/norm.py", 'LIMIT = 1\n', 'LIMIT = 1\nZW2 = ZW\n')), base))
+        expect("new invisible char in an edited file", lambda: apply(out(
+            rep("src/norm.py", "LIMIT = 1", "LIMIT = 1  # \u202e")), base), "invisible")
+        expect("existing invisible line changed", lambda: apply(out(
+            rep("src/norm.py", 'ZW = "', 'ZW = "\u2060')), base), "invisible")
+        expect("existing invisible line duplicated", lambda: apply(out(
+            rep("src/norm.py", "LIMIT = 1", 'LIMIT = 1\nZW = "\u200b\u200d"')), base), "invisible")
+        expect("form feed inside an added line", lambda: apply(out(
+            rep("src/norm.py", "LIMIT = 1", "LIMIT = 1\x0cX = 2")), base), "control")
+        expect("new token in an edited file", lambda: apply(out(
+            rep("src/norm.py", "LIMIT = 1", "T = '" + tok.replace("b", "c") + "'")), base), "github token")
         expect("too many files", lambda: apply(out(*[new(f"f{i}.py") for i in range(51)]), base), "limit 50")
         expect("too many lines", lambda: apply(out(new("big.py", "x\n" * 2001)), base), "lines changed")
         expect("declined", lambda: apply({"status": "cannot", "reason": "brief unclear", "summary": "", "edits": []}, base), "brief unclear")
