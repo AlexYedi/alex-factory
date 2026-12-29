@@ -79,7 +79,8 @@ How you work:
   - create: path, content (the whole file).
   - delete: path.
 - Keep the change as small as the brief allows. Add or update tests when the repo has them for the code you touch.
-- Never touch .github/, .claude/, .git, CLAUDE.md, .mcp.json, .gitattributes, .gitmodules, .gitignore, .env files or key files. Edits there are refused.
+- Never touch .github/, .git, CLAUDE.md, .mcp.json, .gitattributes, .gitmodules, .gitignore, .env files or key files. Edits there are refused.
+- Never touch .claude/ either, except a folder the owner's build notes below name as code you may edit (some repositories keep scripts in .claude/scripts/). Everything else under .claude/ is refused.
 - Never put a token, key or password in any file.
 - The summary says what changed and why, in plain words.
 - If the brief is unclear, contradicts the code, or needs something you cannot do here, return status "cannot" with the reason and an empty edits array. Do not guess.
