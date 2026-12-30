@@ -65,7 +65,7 @@ graph TB
   3. Record that the label swap was acknowledged.
   - `factory:build` is a trigger that is used once. Its absence never cancels a run. Only Done, Canceled or `factory:cancel` does.
   - If you re-apply `factory:build` during an active run, it's deferred and a comment says so. It is never silently used up.
-- **Limits:** 3 attempts per run, and a daily build cap that survives restarts.
+- **Limits:** 3 attempts per run, and a daily build cap that survives restarts. The cap (8) counts attempts per local day on the mini. When it is used up and issues are waiting, the session hooks (`factory_report.py hook` and `prompt`) ask Alex once per session whether to raise it; only his yes runs `factory_dispatch.py raise-cap N`, which lasts until the mini's midnight and is kept in `runs.sqlite` (`cap_raises`). Added 30 Dec at Alex's request.
 - **Source:** it exports the repo tree at the pinned base SHA with no `.git`, no symlinks and nothing from outside the tree (none of the `.env` links that worktrees have) into `~claugemdex/runs/<run>/<attempt>/`, outside any git tree.
 - **Publication**, after the manifest passes validation (§2):
   1. Build the commit with the GitHub Git Data API: blobs, then a tree on the base tree, then a commit with a `Factory-Run: <run>` trailer.
