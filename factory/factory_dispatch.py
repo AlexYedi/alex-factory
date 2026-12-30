@@ -26,6 +26,8 @@ Usage:
   factory_dispatch.py tick            one tick (launchd)
   factory_dispatch.py status          runs that need attention, from SQLite
   factory_dispatch.py setup-labels    create the factory:* labels in Linear (once)
+  factory_dispatch.py raise-cap N [NOTE]  raise today's build cap by N, until local midnight. Run only on
+                                      Alex's explicit yes (the session hook asks him; see factory_report.py)
   factory_dispatch.py --selftest      offline: fake GitHub, Linear and builder, real git and SQLite
 
 Python 3.9 compatible, stdlib only. Never prints a token.
@@ -56,7 +58,9 @@ RUNS_ROOT = "/Users/claugemdex/runs"
 BUILDER_CMD = ["sudo", "-H", "-n", "-u", "claugemdex", "/usr/local/factory/bin/factory-build"]
 
 MAX_ATTEMPTS = 3
-DAILY_CAP = 8                 # attempts started per UTC day, counted in SQLite so a restart can't reset it
+DAILY_CAP = 8                 # attempts started per local day (the mini's midnight), counted in SQLite so a
+                              # restart can't reset it. Alex can raise it for the rest of the day: raise-cap.
+MAX_RAISE = 20                # the most one raise-cap call adds
 MAX_TURNS = 40
 QUOTA_WAIT = timedelta(hours=1)
 BUILDER_TIMEOUT_S = 50 * 60   # the wrapper's own limit is 45 min
@@ -129,6 +133,13 @@ def now():
 
 def iso(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local_day(at=None):
+    """The cap's day: the mini's local date, and that midnight in UTC. A raise lasts until the next midnight."""
+    local = (at or now()).astimezone()
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return local.strftime("%Y-%m-%d"), start.astimezone(timezone.utc)
 
 
 def ulid():
@@ -383,6 +394,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   run_id TEXT NOT NULL, n INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT,
   outcome TEXT, reason TEXT, usage TEXT, PRIMARY KEY (run_id, n));
 CREATE INDEX IF NOT EXISTS runs_issue ON runs(issue_id, state);
+CREATE TABLE IF NOT EXISTS cap_raises (
+  day TEXT NOT NULL, extra INTEGER NOT NULL, at TEXT NOT NULL, note TEXT);
 """
 
 
@@ -424,10 +437,21 @@ class Store:
     def next_attempt_n(self, run_id):
         return self.db.execute("SELECT COALESCE(MAX(n), 0) + 1 FROM attempts WHERE run_id=?", (run_id,)).fetchone()[0]
 
-    def started_today(self):
-        day = now().strftime("%Y-%m-%d")
+    def started_today(self, at=None):
+        since = iso(local_day(at)[1])
         return self.db.execute("SELECT COUNT(*) FROM attempts WHERE started_at >= ? AND outcome IS NOT 'busy'",
-                               (day,)).fetchone()[0]
+                               (since,)).fetchone()[0]
+
+    def cap_today(self, at=None):
+        """DAILY_CAP plus whatever Alex raised it by today. Raises from earlier days never count."""
+        extra = self.db.execute("SELECT COALESCE(SUM(extra), 0) FROM cap_raises WHERE day=?",
+                                (local_day(at)[0],)).fetchone()[0]
+        return DAILY_CAP + extra
+
+    def raise_cap(self, extra, note=None, at=None):
+        self.db.execute("INSERT INTO cap_raises (day, extra, at, note) VALUES (?,?,?,?)",
+                        (local_day(at)[0], extra, iso(at or now()), note))
+        return self.cap_today(at)
 
     def start_attempt(self, run_id, n):
         self.db.execute("INSERT OR REPLACE INTO attempts (run_id, n, started_at) VALUES (?,?,?)",
@@ -706,8 +730,9 @@ class Dispatcher:
                         body=self.failure_text(run_id, "failed"))
             self.cleanup(run_id)
             return False
-        if self.store.started_today() >= DAILY_CAP:
-            self.log(f"{run['issue_key']} {run_id}: daily cap of {DAILY_CAP} attempts reached; waiting")
+        cap = self.store.cap_today()
+        if self.store.started_today() >= cap:
+            self.log(f"{run['issue_key']} {run_id}: daily cap of {cap} attempts reached; waiting")
             return False
         self.built_this_tick = True
         base = run["base_sha"] or self.gh.base_sha(self.cfg["base"])
@@ -947,8 +972,10 @@ def heartbeat(gh, issue_no, fdir, payload, at=None, log=print):
     path = os.path.join(fdir, "heartbeat.json")
     try:
         with open(path) as f:
-            last = datetime.fromisoformat(json.load(f)["sent_at"].replace("Z", "+00:00"))
-        if at - last < HEARTBEAT_EVERY:
+            sent = json.load(f)
+        last = datetime.fromisoformat(sent["sent_at"].replace("Z", "+00:00"))
+        # The session hook reads the cap from here, so a change to it is sent at once, not 25 min later.
+        if at - last < HEARTBEAT_EVERY and sent.get("cap") == payload.get("cap"):
             return False
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -958,7 +985,7 @@ def heartbeat(gh, issue_no, fdir, payload, at=None, log=print):
         log(f"factory-dispatch: heartbeat not sent: {type(exc).__name__}: {str(exc)[:120]}")
         return False
     with open(path, "w") as f:
-        json.dump({"sent_at": iso(at)}, f)
+        json.dump({"sent_at": iso(at), "cap": payload.get("cap")}, f)
     return True
 
 
@@ -977,6 +1004,7 @@ def heartbeat_payload(store_path, stopped):
                                       "GROUP BY state").fetchall():
                 out["open"][r["state"]] = r["n"]
             out["attempts_today"] = store.started_today()
+            out["cap"] = {"day": local_day()[0], "used": out["attempts_today"], "limit": store.cap_today()}
         except sqlite3.Error:
             pass
     return out
@@ -1025,7 +1053,24 @@ def cmd_status():
     for r in rows:
         print(f"{r['issue_key']:10} {r['state']:12} {r['run_id']}  {r['reason'] or ''}  {r['pr_url'] or ''}")
     print(f"factory: {len(rows)} run(s) open or changed in 24 h; {store.started_today()} attempt(s) today "
-          f"(cap {DAILY_CAP})")
+          f"(cap {store.cap_today()}, resets at midnight)")
+    return 0
+
+
+def cmd_raise_cap(args):
+    """Raise today's cap. Run only after Alex says yes; the raise and its note are kept in runs.sqlite."""
+    try:
+        extra = int(args[0])
+    except (IndexError, ValueError):
+        extra = 0
+    if not 1 <= extra <= MAX_RAISE:
+        print(f"factory: raise-cap takes a number from 1 to {MAX_RAISE}")
+        return 2
+    path = os.path.join(factory_dir(), "runs.sqlite")
+    store = Store(path)
+    cap = store.raise_cap(extra, " ".join(args[1:])[:200] or None)
+    print(f"factory: cap for {local_day()[0]} is now {cap} ({DAILY_CAP} + raises); {store.started_today()} used. "
+          "It goes back to " f"{DAILY_CAP} at midnight.")
     return 0
 
 
@@ -1536,6 +1581,26 @@ def selftest():
         check("cap: waits in building", run["state"] == "building" and store.attempts(run["run_id"], False) == 0,
               run["state"])
 
+        # 11. A raise lets the waiting run build today, and only today.
+        check("raise: cap goes up", store.raise_cap(1, "selftest") == DAILY_CAP + 1)
+        tick(d)
+        run = store.run(run["run_id"])
+        check("raise: the waiting run built", store.attempts(run["run_id"], False) == 1, run["state"])
+        check("raise: tomorrow is back to DAILY_CAP", store.cap_today(now() + timedelta(days=1)) == DAILY_CAP)
+        check("raise: yesterday's attempts don't count today",
+              store.started_today(now() + timedelta(days=1)) == 0)
+
+        # 12. The heartbeat goes out at once when the cap picture changes, and stays throttled otherwise.
+        hb2 = os.path.join(root, "hb-cap")
+        os.makedirs(hb2)
+        sends = []
+        hg = type("G", (), {"set_issue_body": lambda self, n, b: sends.append(b)})()
+        t1 = now()
+        heartbeat(hg, 7, hb2, {"cap": {"used": 8, "limit": 8}}, t1, sends.append)
+        same = heartbeat(hg, 7, hb2, {"cap": {"used": 8, "limit": 8}}, t1 + timedelta(minutes=5), sends.append)
+        moved = heartbeat(hg, 7, hb2, {"cap": {"used": 8, "limit": 10}}, t1 + timedelta(minutes=6), sends.append)
+        check("heartbeat: cap change sends now, no change waits", same is False and moved is True, (same, moved))
+
     print(f"factory_dispatch selftest: {'FAILED ' + str(failed[0]) if failed[0] else 'passed'} ({cases[0]} cases)")
     return 1 if failed[0] else 0
 
@@ -1550,6 +1615,8 @@ def main():
         return cmd_status()
     if args == ["setup-labels"]:
         return cmd_setup_labels()
+    if args[:1] == ["raise-cap"]:
+        return cmd_raise_cap(args[1:])
     print(__doc__.split("Usage:")[1].split("Python 3.9")[0].rstrip())
     return 2
 

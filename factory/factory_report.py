@@ -5,11 +5,16 @@ The same report feeds:
   hook      SessionStart hook. Prints a status block at the start of every Claude session, on any machine. It reads
             Linear (factory:* labels) and the mini's heartbeat issue on GitHub, so it needs no SSH and works even
             when the mini is off. Always exits 0 and never blocks a session.
+  prompt    UserPromptSubmit hook. Silent unless the day's build cap is used up while issues wait to build;
+            then, once per session per day, it tells the session to ask Alex whether to raise the cap. Only his
+            yes leads to `factory_dispatch.py raise-cap`. Reads the heartbeat (cached 5 min), and Linear only when
+            the cap is used up. Always exits 0.
   digest    The 05:30 Slack DM, run on the mini by run-job.sh. Same content plus the last 24 h from runs.sqlite,
             also written as JSON (--out). Exit 7 = no SLACK_WEBHOOK_URL, 12 = Slack refused the post.
 
 Usage:
   factory_report.py hook
+  factory_report.py prompt
   factory_report.py text
   factory_report.py digest [--out PATH] [--no-slack]
   factory_report.py --selftest
@@ -31,6 +36,9 @@ BUILDING_STALE = timedelta(hours=2)
 PR_STALE = timedelta(days=3)
 QUOTA_STALE = timedelta(hours=24)
 RUNNER_ENV = os.path.expanduser("~/Developer/Empire_State_Events_Pipeline_Take_3/.env")
+CACHE = os.path.expanduser("~/.cache/factory-report")
+HEARTBEAT_CACHE = timedelta(minutes=5)
+RAISE_CMD = "ssh esep-mini '/usr/bin/python3 ~/Developer/alex-factory/factory/factory_dispatch.py raise-cap {n}'"
 
 # What each flagged state means and the one action that fixes it.
 ACTIONS = {
@@ -110,13 +118,49 @@ def read_flagged(key, gql=None):
     lin = fd.Linear(key)
     try:
         data = (gql or lin._data)(FLAG_QUERY, {"t": fd.REPOS[fd.DEFAULT_REPO]["team"],
-                                                "l": list(fd.STATUS_LABELS.values())})
+                                                "l": list(fd.STATUS_LABELS.values()) + [fd.LABEL_TRIGGER]})
     except fd.Retry as exc:
         return [], f"Linear unreadable ({str(exc)[:80]})"
     return data["issues"]["nodes"], None
 
 
 # ---------------------------------------------------------------- the report
+
+def waiting_count(issues):
+    """Issues that would build if the cap allowed: labeled factory:build and not yet claimed, or claimed and
+    sitting in building (at the cap no attempt can start, so every one of those is waiting)."""
+    n = 0
+    for issue in issues:
+        names = {x["name"] for x in issue["labels"]["nodes"]}
+        status = names & set(fd.STATUS_LABELS.values())
+        if "factory:building" in names or (fd.LABEL_TRIGGER in names and not status):
+            n += 1
+    return n
+
+
+def cap_flag(heartbeat, issues):
+    """A flag when today's cap is used up and issues wait, else None. Needs a fresh heartbeat with a cap."""
+    cap = heartbeat.get("cap") if "error" not in heartbeat else None
+    if not cap or cap.get("used", 0) < cap.get("limit", 1):
+        return None
+    waiting = waiting_count(issues)
+    if not waiting:
+        return None
+    return {"kind": "cap", "waiting": waiting, "day": cap.get("day"),
+            "text": f"⏸ daily build cap used up ({cap['used']}/{cap['limit']} today); {waiting} issue(s) wait until "
+                    "midnight.\n    → ask Alex whether to raise today's cap. Only on his yes: "
+                    + RAISE_CMD.format(n=waiting)}
+
+
+def ask_text(flag):
+    return ("## Factory: build cap reached (YED-564)\n\n"
+            f"Today's build cap on the mini is used up and {flag['waiting']} issue(s) are waiting to build until "
+            "midnight. Alex asked to be offered an override while he is working. Ask him once, in a paragraph of its "
+            f"own at the end of your reply: raise today's cap by {flag['waiting']} so the waiting issues build "
+            "today? Run the command only if his reply says yes (he may name another number, 1 to 20):\n\n"
+            f"    {RAISE_CMD.format(n=flag['waiting'])}\n\n"
+            "If he says no or doesn't answer, don't raise it and don't ask again in this session. The raise ends "
+            "at the mini's midnight on its own.")
 
 def build(heartbeat, issues, linear_error, at=None):
     """Pure: inputs in, report dict out. Every line in `flags` is something Alex should act on."""
@@ -135,6 +179,10 @@ def build(heartbeat, issues, linear_error, at=None):
                           "Remove ~/Developer/esep-private/factory/STOP to resume."})
     else:
         flags.append({"kind": "heartbeat", "text": f"🔴 mini heartbeat unknown: {hb['text']}"})
+    if hb["ok"] and not hb.get("stopped"):
+        flag = cap_flag(heartbeat, issues)
+        if flag:
+            flags.append(flag)
     for issue in issues:
         names = {n["name"] for n in issue["labels"]["nodes"]}
         label = next((l for l in fd.STATUS_LABELS.values() if l in names), None)
@@ -175,14 +223,92 @@ def gather():
 
 # ---------------------------------------------------------------- outputs
 
-def cmd_hook():
+def session_id():
+    """The hook's session id from its stdin JSON; '' when there is none (run by hand)."""
     try:
-        text = render(gather())
+        if sys.stdin.isatty():
+            return ""
+        return str(json.loads(sys.stdin.read() or "{}").get("session_id") or "")
+    except (ValueError, OSError):
+        return ""
+
+
+def asked_path(day, sid, cache=CACHE):
+    safe = "".join(ch for ch in sid if ch.isalnum() or ch == "-")[:80] or "none"
+    return os.path.join(cache, "cap-asked", f"{day}-{safe}")
+
+
+def mark_asked(day, sid, cache=CACHE):
+    if not sid:
+        return
+    path = asked_path(day, sid, cache)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w").close()
+
+
+def cmd_hook():
+    sid = session_id()
+    extra = ""
+    try:
+        report = gather()
+        text = render(report)
+        flag = next((f for f in report["flags"] if f["kind"] == "cap"), None)
+        if flag:
+            extra = "\n\n" + ask_text(flag)
+            mark_asked(flag["day"], sid)
     except Exception as exc:   # a status block must never stop a session
         text = f"🏭 Factory status unavailable ({type(exc).__name__})"
     print(json.dumps({"systemMessage": text,
                       "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext":
-                                             "## Factory status (alex-factory, YED-564)\n\n" + text}}))
+                                             "## Factory status (alex-factory, YED-564)\n\n" + text + extra}}))
+    return 0
+
+
+def cached_heartbeat(cache=CACHE, at=None, read=read_heartbeat):
+    """read_heartbeat, at most once per HEARTBEAT_CACHE: this runs on every prompt, and unauthenticated GitHub
+    allows 60 reads an hour."""
+    at = at or datetime.now(timezone.utc)
+    path = os.path.join(cache, "heartbeat.json")
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+        if at - parse_ts(saved["read_at"]) < HEARTBEAT_CACHE:
+            return saved["heartbeat"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    hb = read()
+    if "error" not in hb:
+        os.makedirs(cache, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"read_at": fd.iso(at), "heartbeat": hb}, f)
+    return hb
+
+
+def prompt_check(sid, cache=CACHE, at=None, read=read_heartbeat, flagged=None):
+    """The text to add to this prompt, or None. Cheap when nothing is capped: no Linear call."""
+    at = at or datetime.now(timezone.utc)
+    hb = cached_heartbeat(cache, at, read)
+    cap = hb.get("cap") if "error" not in hb else None
+    if not cap or cap.get("used", 0) < cap.get("limit", 1) or hb.get("stopped"):
+        return None
+    if at - parse_ts(hb["at"]) > HEARTBEAT_STALE or os.path.exists(asked_path(cap.get("day"), sid, cache)):
+        return None
+    issues, err = (flagged or (lambda: read_flagged(linear_key())))()
+    flag = None if err else cap_flag(hb, issues)
+    if not flag:
+        return None
+    mark_asked(flag["day"], sid, cache)
+    return ask_text(flag)
+
+
+def cmd_prompt():
+    try:
+        text = prompt_check(session_id())
+    except Exception:   # never block or slow a prompt with an error
+        text = None
+    if text:
+        print(json.dumps({"systemMessage": "🏭 Factory: today's build cap is used up and issues are waiting.",
+                          "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
     return 0
 
 
@@ -279,6 +405,40 @@ def selftest():
     r = build(fresh, [], "no LINEAR_API_KEY, so factory issues aren't shown", t)
     check("no key: still healthy line, says why", "🟢" in render(r) and "no LINEAR_API_KEY" in render(r), render(r))
 
+    # Cap: asks only when the cap is used up and something waits.
+    capped = dict(fresh, cap={"day": "2026-12-28", "used": 8, "limit": 8})
+    trig = lambda k: {"identifier": k, "title": "t", "url": "u", "updatedAt": ago(minutes=5),   # noqa: E731
+                      "labels": {"nodes": [{"name": "factory:build"}]}, "comments": {"nodes": []}}
+    r = build(capped, [trig("YED-20"), issue("YED-21", "factory:building", minutes=20)], None, t)
+    cf = [f for f in r["flags"] if f["kind"] == "cap"]
+    check("cap: flagged with waiting count", cf and cf[0]["waiting"] == 2 and "raise-cap 2" in cf[0]["text"], r["flags"])
+    check("cap: not flagged with room left", not [f for f in build(dict(fresh, cap={"day": "d", "used": 7, "limit": 8}),
+                                                   [trig("YED-20")], None, t)["flags"]])
+    check("cap: not flagged when nothing waits", not build(capped, [issue("YED-1", "factory:pr-open", hours=1)],
+                                                         None, t)["flags"])
+    check("cap: a triggered issue already in pr-open isn't waiting",
+          waiting_count([{"labels": {"nodes": [{"name": "factory:build"}, {"name": "factory:pr-open"}]}}]) == 0)
+    check("cap: not flagged when paused", not [f for f in build(dict(capped, stopped=True), [trig("YED-20")], None,
+                                                              t)["flags"] if f["kind"] == "cap"])
+    import tempfile
+    with tempfile.TemporaryDirectory() as cdir:
+        reads = []
+        rd = lambda: reads.append(1) or capped   # noqa: E731
+        fl = lambda: ([trig("YED-20")], None)    # noqa: E731
+        first = prompt_check("s1", cdir, t, rd, fl)
+        check("prompt: asks once", first and "raise-cap 1" in first, first)
+        check("prompt: not again in the same session", prompt_check("s1", cdir, t, rd, fl) is None)
+        check("prompt: a new session asks", prompt_check("s2", cdir, t, rd, fl) is not None)
+        check("prompt: heartbeat read once per 5 min", len(reads) == 1, reads)
+        quiet = lambda: (_ for _ in ()).throw(AssertionError("Linear read with room left"))   # noqa: E731
+        roomy = lambda: dict(fresh, cap={"day": "d", "used": 3, "limit": 8})                 # noqa: E731
+        check("prompt: room left is silent, no Linear call",
+              prompt_check("s3", cdir + "/x", t, roomy, quiet) is None)
+        old = lambda: dict(capped, at=ago(hours=3))   # noqa: E731
+        check("prompt: stale heartbeat is silent", prompt_check("s4", cdir + "/y", t, old, fl) is None)
+        check("prompt: Linear error is silent",
+              prompt_check("s5", cdir + "/z", t, rd, lambda: ([], "Linear unreadable")) is None)
+
     body = fd.heartbeat_body({"at": ago(minutes=1), "stopped": False, "open": {}})
     check("heartbeat body round-trips", heartbeat_from_body(body)["at"] == ago(minutes=1))
     check("garbage body is None", heartbeat_from_body("hello") is None and heartbeat_from_body("```json\n[1]\n```") is None)
@@ -316,6 +476,8 @@ def main():
         return selftest()
     if args == ["hook"]:
         return cmd_hook()
+    if args == ["prompt"]:
+        return cmd_prompt()
     if args == ["text"]:
         print(render(gather()))
         return 0
