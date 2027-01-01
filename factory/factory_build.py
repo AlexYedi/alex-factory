@@ -246,9 +246,12 @@ def classify(returncode, out, err):
              if isinstance(result.get(k), (int, float))}
     usage["permission_denials"] = len(result.get("permission_denials") or [])
     text = str(result.get("result") or "").lower()
-    if result.get("api_error_status") == 429 or "usage limit" in text or "rate limit" in text:
+    failed = bool(result.get("is_error")) or result.get("subtype") != "success"
+    # Only a failed run can be a usage limit. A finished build whose own summary mentions a "rate limit" (YED-657 was
+    # about GitHub's) is a result, not a quota stop; reading it as one threw away two good builds on 1 Jan.
+    if result.get("api_error_status") == 429 or (failed and ("usage limit" in text or "rate limit" in text)):
         return {"status": "quota", "reason": "usage or rate limit", "usage": usage}
-    if result.get("is_error") or result.get("subtype") != "success":
+    if failed:
         return {"status": "error", "reason": f"claude run ended: {str(result.get('subtype'))[:100]}", "usage": usage}
     structured = result.get("structured_output")
     if not isinstance(structured, dict):
@@ -316,11 +319,14 @@ if mode == "sleep":
     time.sleep(30)
 if mode == "quota":
     print(json.dumps({"is_error": True, "subtype": "error", "api_error_status": 429, "result": "x"})); sys.exit(1)
+if mode == "quota-text":
+    print(json.dumps({"is_error": True, "subtype": "error", "result": "Claude usage limit reached"})); sys.exit(1)
 if mode == "garbage":
     print("not json"); sys.exit(1)
 out = {"status": "done", "summary": "added a test", "edits": [
     {"op": "create", "path": "tests/test_x.py", "content": "def test():\n    pass\n"}]}
 print(json.dumps({"is_error": False, "subtype": "success", "num_turns": 3, "duration_ms": 10,
+                  "result": "Cut the GitHub rate limit reads." if mode == "ratelimit-text" else "",
                   "structured_output": out, "permission_denials": []}))
 '''
 
@@ -387,6 +393,10 @@ def selftest():
         os.remove(os.path.join(notes_dir, "esep.md"))
         code, res = run("quota")
         check("quota", res["status"] == "quota", res)
+        code, res = run("quota-text")
+        check("quota named only in a failed run's text", res["status"] == "quota", res)
+        code, res = run("ratelimit-text")
+        check("a finished build that mentions a rate limit is ok, not quota", res["status"] == "ok", res)
         code, res = run("garbage")
         check("garbage output", res["status"] == "error", res)
         code, res = run("sleep")
