@@ -167,7 +167,12 @@ Without a learning loop, build 50 would need as much back-and-forth as build 1. 
 - **ESEP's code folder.** ESEP keeps its code in `.claude/scripts/`, which the checker refused along with all of `.claude/`. Each repo's settings can now open named `.claude` folders; ESEP opens `.claude/scripts/**` only. Settings, hooks, agents, skills, commands, references and `.state` stay closed for every repo, and ESEP's privacy guards and data contracts stay denied inside the open folder.
 
 **After the pilot:**
-- **Revise loop**, YED-655: `factory:revise` plus Alex's Linear comment reruns the build. Feedback comes only from Linear, never from public PR comments.
+- **Revise loop**, YED-655 (built 1 Jan): `factory:revise` plus Alex's Linear comment reruns the build. Feedback comes only from Linear, never from public PR comments. How it works:
+  - The feedback is every comment by the Linear key's owner (Alex) posted after the factory's latest comment on the issue. The factory posts with the same key, so its own comments are told apart by their fixed IDs. Comments by anyone else, or by a bot, are ignored. A Claude session that comments with Alex's key counts as Alex, so a note written after the PR comment becomes part of the feedback.
+  - The revise is a new run that points at the one whose PR it updates (`parent_run`, with the feedback kept in `feedback` for the retro). The builder gets the current brief plus the feedback, in a workspace exported from the PR's head, so its earlier change is already there.
+  - The revision is one commit on top of the PR head. The branch is fast-forwarded only if it still points at that head. If Alex pushed meanwhile, nothing is overwritten and the run goes to needs-human. Once pushed, the revise run takes over watching the PR, and the earlier run ends as `revised`.
+  - Attempts, the daily cap and `factory:cancel` work as for a first build. A canceled or failed revise leaves the PR open and still watched.
+  - With no open factory PR, or no new comment from Alex, the factory posts one comment saying why, removes the label and builds nothing.
 - **Weekly retro**, YED-656: an agent reads the week's runs and edit diffs, then proposes changes to the notes, the brief check and the limits as a PR. It also sends a Slack trend of Alex's active minutes per merged PR, edits per PR and rounds per issue.
 
 **Rule:** nothing changes the builder's prompt automatically. A self-updating prompt fed by what it reads opens a path for prompt injection and drift. Every lesson goes through a reviewed PR.
