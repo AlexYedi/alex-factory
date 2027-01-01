@@ -24,6 +24,8 @@ proposed and what was merged.
 
 Usage:
   factory_dispatch.py tick            one tick (launchd)
+                                      `factory:revise` on an issue with an open factory PR reruns the builder on
+                                      that PR's branch with Alex's new Linear comments as feedback (YED-655)
   factory_dispatch.py status          runs that need attention, from SQLite
   factory_dispatch.py setup-labels    create the factory:* labels in Linear (once)
   factory_dispatch.py raise-cap N [NOTE]  raise today's build cap by N, until local midnight. Run only on
@@ -66,6 +68,7 @@ QUOTA_WAIT = timedelta(hours=1)
 BUILDER_TIMEOUT_S = 50 * 60   # the wrapper's own limit is 45 min
 MAX_EDIT_DIFF = 200_000
 MAX_BRIEF = 20_000            # the wrapper refuses longer briefs
+MAX_FEEDBACK = 8_000          # Alex's revise comments, joined
 MAX_RETRIES = 36              # ticks in a row a run may fail to move (~6 h) before it goes to needs_human
 HEARTBEAT_EVERY = timedelta(minutes=25)   # the cloud check alerts at 2 h; one edit per ~30 min is plenty
 
@@ -95,6 +98,7 @@ REPOS = {
 DEFAULT_REPO = "esep"
 
 LABEL_TRIGGER = "factory:build"
+LABEL_REVISE = "factory:revise"
 LABEL_CANCEL = "factory:cancel"
 STATUS_LABELS = {
     "building": "factory:building",
@@ -103,7 +107,7 @@ STATUS_LABELS = {
     "needs_human": "factory:needs-human",
     "failed": "factory:failed",
 }
-ALL_LABELS = [LABEL_TRIGGER, LABEL_CANCEL] + list(STATUS_LABELS.values())
+ALL_LABELS = [LABEL_TRIGGER, LABEL_REVISE, LABEL_CANCEL] + list(STATUS_LABELS.values())
 
 ACTIVE = ("claimed", "building", "quota_wait", "validated", "committed", "pushed", "pr_open")
 TERMINAL = ("done", "failed", "needs_human", "canceled")
@@ -196,6 +200,15 @@ def check_brief(brief):
             "`Where:`), then add `factory:build` again. No build attempt was used.")
 
 
+def revision_brief(brief, feedback, pr_number):
+    """What the builder gets for a revise: the brief, then Alex's feedback. The workspace is the PR branch."""
+    return (f"{brief}\n\n## Revision\nThis is a revision of your earlier change for this brief (PR #{pr_number}). "
+            "The repository you have is that PR's branch, so your earlier change is already in it. Change it as "
+            "Alex's feedback below says, and keep the rest of the earlier change unless the feedback says "
+            "otherwise. Your edits are applied on top of the branch.\n\nAlex's feedback, from the Linear issue:\n\n"
+            + feedback)
+
+
 # ---------------------------------------------------------------- clients
 
 class GitHub:
@@ -265,6 +278,15 @@ class GitHub:
         if code == 422:
             return False
         raise Retry(f"GitHub create ref: HTTP {code}")
+
+    def update_ref(self, branch, sha):
+        """Fast-forward only. False when GitHub says it isn't one (422): the branch moved."""
+        code, _ = self._call("PATCH", f"/git/refs/heads/{branch}", {"sha": sha, "force": False})
+        if code == 200:
+            return True
+        if code == 422:
+            return False
+        raise Retry(f"GitHub update ref {branch}: HTTP {code}")
 
     def delete_ref(self, branch):
         """Delete a branch. Already gone (404/422) counts as done, so a redo after a crash is harmless."""
@@ -352,10 +374,19 @@ class Linear:
         self._data("mutation($i: IssueLabelCreateInput!) { issueLabelCreate(input: $i) { success } }",
                    {"i": {"name": name, "teamId": team, "color": "#6B7280"}})
 
-    def triggered(self, team):
+    def triggered(self, team, label=LABEL_TRIGGER):
         q = ("query($t: String!, $l: String!) { issues(first: 20, filter: {team: {key: {eq: $t}}, "
              "labels: {name: {eq: $l}}}) { nodes { " + self.ISSUE_FIELDS + " } } }")
-        return self._data(q, {"t": team, "l": LABEL_TRIGGER})["issues"]["nodes"]
+        return self._data(q, {"t": team, "l": label})["issues"]["nodes"]
+
+    def viewer_id(self):
+        """The Linear user this key belongs to: Alex. Only his comments count as revise feedback."""
+        return self._data("query { viewer { id } }", {})["viewer"]["id"]
+
+    def issue_comments(self, issue_id):
+        q = ("query($id: String!) { issue(id: $id) { comments(first: 100) { nodes { id createdAt body "
+             "user { id } botActor { id } } } } }")
+        return self._data(q, {"id": issue_id})["issue"]["comments"]["nodes"]
 
     def issue(self, issue_id):
         q = "query($id: String!) { issue(id: $id) { " + self.ISSUE_FIELDS + " } }"
@@ -404,6 +435,10 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(runs)")}
+        for col in ("parent_run", "feedback"):   # YED-655: a revise run points at the run whose PR it updates
+            if col not in have:
+                self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
 
     def insert_run(self, **cols):
         cols.setdefault("created_at", iso(now()))
@@ -422,6 +457,11 @@ class Store:
     def active(self):
         marks = ",".join("?" * len(ACTIVE))
         return self.db.execute(f"SELECT * FROM runs WHERE state IN ({marks}) ORDER BY run_id", ACTIVE).fetchall()
+
+    def active_all(self, issue_id):
+        marks = ",".join("?" * len(ACTIVE))
+        return self.db.execute(f"SELECT * FROM runs WHERE issue_id=? AND state IN ({marks}) ORDER BY run_id",
+                               (issue_id,) + ACTIVE).fetchall()
 
     def active_for(self, issue_id):
         marks = ",".join("?" * len(ACTIVE))
@@ -587,8 +627,11 @@ class Dispatcher:
         """Save the new state together with what Linear must be told, then tell it. If Linear fails, the
         pending note stays and every tick retries it (flush_pending), terminal run or not; the step that
         led here is never redone."""
+        label = state
+        if state == "canceled" and self.parent_open(run):
+            label = "pr_open"   # a canceled revise leaves the PR open and still watched
         self.store.update(run["run_id"], state=state, reason=reason,
-                          pending=json.dumps({"state": state, "kind": kind, "body": body}))
+                          pending=json.dumps({"state": label, "kind": kind, "body": body}))
         self.flush(self.store.run(run["run_id"]), issue)
         self.log(f"{run['issue_key']} {run['run_id']}: {state}" + (f" ({reason})" if reason else ""))
 
@@ -675,6 +718,92 @@ class Dispatcher:
             self.guarded(run)
             if self.built_this_tick:
                 return
+        for issue in self.linear.triggered(self.cfg["team"], LABEL_REVISE):
+            if issue["state"]["type"] not in ("completed", "canceled"):
+                try:
+                    self.pick_up_revise(issue)
+                except Retry as exc:   # unknown: look again next tick, and keep the other issues moving
+                    self.log(f"{issue['identifier']}: revise check retries next tick: {exc}")
+            if self.built_this_tick:
+                return
+
+    def pick_up_revise(self, issue):
+        """`factory:revise`: rerun the builder on the open PR's branch with Alex's new Linear comments as
+        feedback. Feedback comes only from Linear comments by the key's owner (Alex), never from the public PR."""
+        rows = self.store.active_all(issue["id"])
+        if any(r["parent_run"] and not r["label_acked"] for r in rows):
+            return   # still our own trigger: the run removes it
+        busy = [r for r in rows if r["state"] != "pr_open"]
+        if busy:
+            self.notify(busy[-1], "revise-deferred", f"`factory:revise` was added while run `{busy[-1]['run_id']}` "
+                        "is still going. It's left in place and is looked at again when that run has opened or "
+                        "updated its PR.")
+            return
+        parent = rows[-1] if rows else None
+        why, pr, feedback = None, None, ""
+        if parent is None or not parent["pr_number"]:
+            why = "there's no open factory PR on this issue to revise. Use `factory:build` to start one."
+        else:
+            pr = self.gh.get_pr(parent["pr_number"])
+            head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name", self.cfg["github"])
+            if pr.get("state") != "open" or pr["head"]["ref"] != parent["branch"] or head_repo != self.cfg["github"]:
+                why = f"PR #{parent['pr_number']} isn't open on the factory's branch any more, so there's nothing to revise."
+        brief = extract_brief(issue["description"])
+        if check_brief(brief):
+            brief = parent["brief"] if parent else None
+        if not why:
+            feedback = self.feedback(issue, parent)
+            if not feedback:
+                why = ("there's no new comment from you since the factory's last comment, so there's nothing to "
+                       "revise from. Comment with what to change, then add `factory:revise` again.")
+            elif len(feedback) > MAX_FEEDBACK:
+                why = f"the feedback comments come to over {MAX_FEEDBACK:,} characters. Shorten them, then add `factory:revise` again."
+            elif len(revision_brief(brief, feedback, parent["pr_number"])) > MAX_BRIEF:
+                why = f"the brief plus the feedback is over {MAX_BRIEF:,} characters. Shorten one, then add `factory:revise` again."
+        if why:
+            self.revise_question(issue, parent, why)
+            return
+        run_id = ulid()
+        title = (issue["title"] or "").strip()[:300] or issue["identifier"]
+        self.store.insert_run(run_id=run_id, repo=self.repo_name, issue_id=issue["id"], issue_key=issue["identifier"],
+                              title=title, brief=brief, feedback=feedback, parent_run=parent["run_id"],
+                              state="claimed", base_sha=pr["head"]["sha"], branch=parent["branch"],
+                              pr_number=parent["pr_number"], pr_url=parent["pr_url"])
+        self.log(f"{issue['identifier']} {run_id}: claimed (revise of {parent['run_id']})")
+        self.guarded(self.store.run(run_id))
+
+    def feedback(self, issue, parent):
+        """Alex's comments newer than the factory's latest comment on this issue, oldest first. The key is
+        Alex's, so the factory's own comments are his too: they are told apart by their fixed IDs."""
+        owner = self.linear.viewer_id()
+        ours = set()
+        for r in self.store.db.execute("SELECT run_id, notified FROM runs WHERE issue_id=?", (issue["id"],)):
+            ours.update(comment_id(r["run_id"], k) for k in json.loads(r["notified"]))
+        comments = sorted(self.linear.issue_comments(issue["id"]), key=lambda c: c["createdAt"])
+        cutoff = max((c["createdAt"] for c in comments if c["id"] in ours), default=parent["created_at"])
+        picked = [c["body"].strip() for c in comments
+                  if c["createdAt"] > cutoff and c["id"] not in ours and not c.get("botActor")
+                  and (c.get("user") or {}).get("id") == owner and (c.get("body") or "").strip()]
+        return "\n\n---\n\n".join(picked)
+
+    def revise_question(self, issue, parent, why):
+        """No attempt used, and the PR's label stays: the PR is still open and watched. Comment first, trigger
+        off last, so a crash repeats nothing."""
+        seen = self.store.db.execute("SELECT run_id FROM runs WHERE issue_id=? AND reason='revise check' "
+                                     "AND label_acked=0", (issue["id"],)).fetchone()
+        if seen:
+            run = self.store.run(seen["run_id"])
+        else:
+            run_id = ulid()
+            self.store.insert_run(run_id=run_id, repo=self.repo_name, issue_id=issue["id"],
+                                  issue_key=issue["identifier"], title=(issue["title"] or "")[:300] or "revise",
+                                  state="needs_human", reason="revise check",
+                                  parent_run=parent["run_id"] if parent else None)
+            run = self.store.run(run_id)
+        self.notify(run, "revise", "`factory:revise` did nothing: " + why)
+        self.linear.remove_label(issue["id"], self.label_ids[LABEL_REVISE])
+        self.store.update(run["run_id"], label_acked=1)
+        self.log(f"{issue['identifier']} {run['run_id']}: revise check: {why}")
 
     def brief_question(self, issue, run, question):
         """No attempt used. The comment goes first; the trigger comes off last, so a crash repeats nothing."""
@@ -709,8 +838,9 @@ class Dispatcher:
     def step_claimed(self, run):
         if not run["label_acked"]:
             issue = self.linear.issue(run["issue_id"])
-            if LABEL_TRIGGER in {n["name"] for n in issue["labels"]["nodes"]}:
-                self.linear.remove_label(issue["id"], self.label_ids[LABEL_TRIGGER])
+            trigger = LABEL_REVISE if run["parent_run"] else LABEL_TRIGGER
+            if trigger in {n["name"] for n in issue["labels"]["nodes"]}:
+                self.linear.remove_label(issue["id"], self.label_ids[trigger])
             self.set_status(issue, "building")
             self.store.update(run["run_id"], label_acked=1)
         self.store.update(run["run_id"], state="building")
@@ -755,7 +885,9 @@ class Dispatcher:
             return False
         self.store.start_attempt(run_id, n)
         request = {"version": 2, "run_id": run_id, "attempt": n_counted, "issue_key": run["issue_key"],
-                   "repo": self.repo_name, "title": run["title"], "brief": run["brief"],
+                   "repo": self.repo_name, "title": run["title"],
+                   "brief": revision_brief(run["brief"], run["feedback"], run["pr_number"]) if run["parent_run"]
+                   else run["brief"],
                    "claude_token": self.claude_token, "max_turns": MAX_TURNS}
         result = self.builder(request)
         status, usage = result.get("status"), result.get("usage")
@@ -793,9 +925,9 @@ class Dispatcher:
             declined = reason.startswith("builder declined")
             self.finish(run, "needs_human", reason, kind="refused", body=(
                 f"The builder couldn't do run `{run_id}`: {reason[len('builder declined: '):]}\n\nAnswer in the "
-                "build brief, then add `factory:build` again." if declined else
+                f"build brief or a comment, then add {self.again(run)} again." if declined else
                 f"Run `{run_id}` stopped: the proposed change was refused by the checker.\n\nReason: {reason}\n\n"
-                "Nothing was pushed. Fix the brief or the rule, then add `factory:build` again."))
+                f"Nothing was pushed. Fix the brief or the rule, then add {self.again(run)} again."))
             self.cleanup(run_id)
             return False
         self.store.end_attempt(run_id, n, "ok", None, usage)
@@ -822,12 +954,17 @@ class Dispatcher:
                              "commit and PR, so fix it, then add `factory:build` again.")
             return False
         message = f"{run['issue_key']}: {run['title'][:200]}\n\nFactory-Run: {run['run_id']}\n"
+        if run["parent_run"]:
+            message = (f"{run['issue_key']}: revise from Alex's feedback\n\nFactory-Run: {run['run_id']}\n"
+                       f"Revises: {run['parent_run']}\n")
         sha = self.gh.make_commit(run["base_sha"], self.gh.commit_tree(run["base_sha"]), entries, message,
                                   run["commit_date"])
-        branch = f"factory/{run['issue_key'].lower()}-{run['run_id'].lower()}"
+        branch = run["branch"] or f"factory/{run['issue_key'].lower()}-{run['run_id'].lower()}"
         self.store.update(run["run_id"], state="committed", expected_sha=sha, branch=branch)
 
     def step_committed(self, run):
+        if run["parent_run"]:
+            return self.push_revision(run)
         current = self.gh.ref_sha(run["branch"])
         if current is None:
             if self.gh.create_ref(run["branch"], run["expected_sha"]):
@@ -843,6 +980,26 @@ class Dispatcher:
                              "`factory:build` again.")
             return False
         self.store.update(run["run_id"], state="pushed")
+
+    def push_revision(self, run):
+        """Fast-forward the PR branch from the commit the revision was built on to the revision. If the branch
+        moved meanwhile, nothing is overwritten. Once pushed, the revise run takes over watching the PR."""
+        current = self.gh.ref_sha(run["branch"])
+        if current == run["base_sha"]:
+            current = run["expected_sha"] if self.gh.update_ref(run["branch"], run["expected_sha"]) \
+                else self.gh.ref_sha(run["branch"])
+        if current != run["expected_sha"]:
+            self.finish(run, "needs_human", f"branch {run['branch']} moved during the revise", kind="ref",
+                        body=f"Run `{run['run_id']}` stopped: branch `{run['branch']}` no longer points at the "
+                             f"commit the revision was built on (`{run['base_sha'][:10]}`), so it wasn't pushed. "
+                             f"Nothing was overwritten, and PR #{run['pr_number']} is unchanged.")
+            return False
+        with self.store.db:
+            self.store.db.execute("BEGIN")
+            self.store.update(run["run_id"], state="pushed")
+            self.store.db.execute("UPDATE runs SET state='done', outcome='revised', reason=?, updated_at=? "
+                                  "WHERE run_id=? AND state='pr_open'",
+                                  (f"revised by {run['run_id']}", iso(now()), run["parent_run"]))
 
     def step_pushed(self, run):
         pr = self.gh.find_pr(run["branch"])
@@ -862,9 +1019,11 @@ class Dispatcher:
         if "pr" not in json.loads(run["notified"]):
             # Label and comment live here, not in step_pushed, so a crash between them is redone next tick.
             self.set_status(self.linear.issue(run["issue_id"]), "pr_open")
-            self.notify(run, "pr", f"PR opened: {run['pr_url']}\n\nRun `{run['run_id']}`, base "
-                                   f"`{run['base_sha'][:10]}`.\n\nWhat the builder says it did:\n\n> "
-                                   + (run["summary"] or "").replace("\n", "\n> "))
+            head = (f"Revision pushed to {run['pr_url']}\n\nRun `{run['run_id']}`, built on `{run['base_sha'][:10]}` "
+                    "from your feedback." if run["parent_run"] else
+                    f"PR opened: {run['pr_url']}\n\nRun `{run['run_id']}`, base `{run['base_sha'][:10]}`.")
+            self.notify(run, "pr", head + "\n\nWhat the builder says it did:\n\n> "
+                        + (run["summary"] or "").replace("\n", "\n> "))
             self.cleanup(run["run_id"])
         pr = self.gh.get_pr(run["pr_number"])
         if pr.get("state") != "closed":
@@ -902,12 +1061,24 @@ class Dispatcher:
         if self.gh.ref_sha(run["branch"]) == head:
             self.gh.delete_ref(run["branch"])
 
+    def again(self, run):
+        return "`factory:revise`" if run["parent_run"] else "`factory:build`"
+
+    def parent_open(self, run):
+        """A revise run's parent still watches the PR (the revise never pushed)."""
+        if not run["parent_run"]:
+            return False
+        parent = self.store.run(run["parent_run"])
+        return bool(parent) and parent["state"] == "pr_open"
+
     def failure_text(self, run_id, kind):
+        run = self.store.run(run_id)
         rows = self.store.db.execute("SELECT n, outcome, reason FROM attempts WHERE run_id=? ORDER BY n",
                                      (run_id,)).fetchall()
         lines = "\n".join(f"- attempt {r['n']}: {r['outcome']}: {r['reason'] or ''}" for r in rows)
-        return (f"Run `{run_id}` failed after {MAX_ATTEMPTS} attempts. Nothing was pushed.\n\n{lines}\n\n"
-                "Add `factory:build` again to start a fresh run.")
+        pushed = (f"PR #{run['pr_number']} is unchanged." if run["parent_run"] else "Nothing was pushed.")
+        return (f"Run `{run_id}` failed after {MAX_ATTEMPTS} attempts. {pushed}\n\n{lines}\n\n"
+                f"Add {self.again(run)} again to start a fresh run.")
 
     def cleanup(self, run_id):
         shutil.rmtree(os.path.join(self.runs_root, run_id), ignore_errors=True)
@@ -1093,9 +1264,13 @@ class Crash(Exception):
     pass
 
 
+OWNER = "user-alex"
+
+
 class FakeLinear:
     def __init__(self):
         self.issues, self.comments, self.fail_next = {}, {}, None
+        self.thread, self.clock = [], 0   # every comment as Linear returns it, in order
         self.label_ids = {n: "L-" + n for n in ALL_LABELS}
 
     def _maybe_fail(self, op):
@@ -1114,9 +1289,25 @@ class FakeLinear:
     def by_id(self, issue_id):
         return next(i for i in self.issues.values() if i["id"] == issue_id)
 
-    def triggered(self, team):
+    def triggered(self, team, label=LABEL_TRIGGER):
         return [json.loads(json.dumps(i)) for i in self.issues.values()
-                if LABEL_TRIGGER in {n["name"] for n in i["labels"]["nodes"]}]
+                if label in {n["name"] for n in i["labels"]["nodes"]}]
+
+    def viewer_id(self):
+        return OWNER
+
+    def say(self, key, body, user=OWNER, bot=False, cid=None):
+        """A comment that isn't the factory's: Alex's by default."""
+        self.clock += 1
+        self.thread.append({"id": cid or f"c-{self.clock}", "issue": "id-" + key, "body": body,
+                            "createdAt": f"2027-01-01T00:00:{self.clock:02d}.000Z", "user": {"id": user},
+                            "botActor": {"id": "b"} if bot else None})
+
+    def issue_comments(self, issue_id):
+        return [dict(c) for c in self.thread if c["issue"] == issue_id]
+
+    def tag(self, key, label):
+        self.issues[key]["labels"]["nodes"].append({"id": "L-" + label, "name": label})
 
     def issue(self, issue_id):
         return json.loads(json.dumps(self.by_id(issue_id)))
@@ -1137,6 +1328,9 @@ class FakeLinear:
 
     def comment(self, issue_id, cid, body):
         self._maybe_fail("comment")
+        if cid not in self.comments:
+            key = self.by_id(issue_id)["identifier"]
+            self.say(key, body, cid=cid)   # the factory posts with Alex's key
         self.comments.setdefault(cid, (issue_id, body))
         self._maybe_fail("comment_after")
 
@@ -1144,7 +1338,7 @@ class FakeLinear:
 class FakeGitHub:
     def __init__(self, base):
         self.base, self.refs, self.prs, self.commits, self.fail_next = base, {}, [], {}, None
-        self.merged_head = None
+        self.merged_head, self.parents = None, {}
 
     def _maybe_fail(self, op):
         if self.fail_next == op:
@@ -1161,6 +1355,7 @@ class FakeGitHub:
         self._maybe_fail("make_commit")
         sha = hashlib.sha1(json.dumps([base_sha, base_tree, entries, message, date]).encode()).hexdigest()
         self.commits[sha] = entries
+        self.parents[sha] = base_sha
         return sha
 
     def ref_sha(self, branch):
@@ -1175,6 +1370,18 @@ class FakeGitHub:
             return False
         self.refs[branch] = sha
         self._maybe_fail("create_ref_after")
+        return True
+
+    def update_ref(self, branch, sha):
+        self._maybe_fail("update_ref")
+        if self.refs.get(branch) != self.parents.get(sha):
+            return False
+        self.refs[branch] = sha
+        for p in self.prs:
+            if p["head"]["ref"] == branch and p["state"] == "open":
+                p["head"]["sha"] = sha
+                p["commits"] += 1
+        self._maybe_fail("update_ref_after")
         return True
 
     def delete_ref(self, branch):
@@ -1263,7 +1470,12 @@ def selftest():
 
         def builder(req):
             check("request carries no path", "workspace" not in req and req["version"] == 2)
+            outputs["req"] = req
             mode = outputs["next"] or "ok"
+            if mode == "revise":
+                return {"status": "ok", "usage": {"num_turns": 2}, "output": {
+                    "status": "done", "summary": "Renamed as asked.", "edits": [
+                        {"op": "replace", "path": "src/tool.py", "old": "return 2", "new": "return 3"}]}}
             if mode == "quota":
                 return {"status": "quota", "reason": "usage limit"}
             if mode == "error":
@@ -1600,6 +1812,162 @@ def selftest():
         same = heartbeat(hg, 7, hb2, {"cap": {"used": 8, "limit": 8}}, t1 + timedelta(minutes=5), sends.append)
         moved = heartbeat(hg, 7, hb2, {"cap": {"used": 8, "limit": 10}}, t1 + timedelta(minutes=6), sends.append)
         check("heartbeat: cap change sends now, no change waits", same is False and moved is True, (same, moved))
+
+        # 13. Revise loop (YED-655).
+        def pr_head_commit():
+            """The PR head as a real commit in the source repo (the fake GitHub's commits aren't real), so the
+            revise can export it. Same change the builder made: return 2, echo hello."""
+            with open(os.path.join(src, "src", "tool.py"), "w") as f:
+                f.write("def main():\n    return 2\n")
+            with open(os.path.join(src, "run.sh"), "w") as f:
+                f.write("#!/bin/sh\necho hello\n")
+            run_git("add", "-A")
+            run_git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "pr head")
+            sha = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], stdout=subprocess.PIPE,
+                                 check=True).stdout.decode().strip()
+            run_git("branch", "-f", "pr-head", sha)   # reachable, so the mirror's fetch brings it
+            run_git("reset", "-q", "--hard", base)
+            return sha
+
+        head_sha = pr_head_commit()
+
+        def opened(name, key="YED-20"):
+            d, store, lin, gh = fresh(name)
+            lin.add(key, good_brief)
+            tick(d)
+            parent = store.db.execute("SELECT * FROM runs").fetchone()
+            gh.refs[parent["branch"]] = head_sha
+            gh.prs[0]["head"]["sha"] = head_sha
+            gh.parents[head_sha] = base
+            return d, store, lin, gh, parent
+
+        d, store, lin, gh, parent = opened("revise")
+        lin.say("YED-20", "An outsider's idea: delete everything.", user="someone-else")
+        lin.say("YED-20", "Automation noise.", bot=True)
+        lin.say("YED-20", "Return 3, not 2.")
+        lin.tag("YED-20", LABEL_REVISE)
+        outputs["next"] = "revise"
+        tick(d)
+        outputs["next"] = None
+        runs = store.db.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
+        child = runs[-1]
+        brief = outputs["req"]["brief"]
+        check("revise: one new run, pushed and watching the same PR", len(runs) == 2 and child["state"] == "pr_open"
+              and child["parent_run"] == parent["run_id"] and child["pr_number"] == parent["pr_number"]
+              and len(gh.prs) == 1, [(r["state"], r["parent_run"]) for r in runs])
+        check("revise: parent handed over", runs[0]["state"] == "done" and runs[0]["outcome"] == "revised",
+              dict(runs[0]))
+        check("revise: built on the PR head, branch fast-forwarded", child["base_sha"] == head_sha
+              and gh.refs[parent["branch"]] == child["expected_sha"] and gh.parents[child["expected_sha"]] == head_sha)
+        check("revise: brief has the brief and Alex's comment only",
+              "src/tool.py" in brief and "Return 3, not 2." in brief and "## Revision" in brief
+              and "outsider" not in brief and "noise" not in brief and "PR opened" not in brief, brief)
+        check("revise: labels", lin.names("YED-20") == ["factory:pr-open"], lin.names("YED-20"))
+        check("revise: one revision comment", sum("Revision pushed" in b for _, b in lin.comments.values()) == 1)
+        check("revise: attempt counted", store.attempts(child["run_id"]) == 1)
+        tick(d)
+        check("revise: second tick no duplicates", len(store.db.execute("SELECT * FROM runs").fetchall()) == 2
+              and len(lin.comments) == 2)
+        gh.prs[0].update(state="closed", merged_at="x")
+        tick(d)
+        child = store.run(child["run_id"])
+        check("revise: merge finishes the revise run", child["state"] == "done" and child["outcome"] == "merged"
+              and parent["branch"] not in gh.refs, dict(child))
+
+        # Only comments newer than the factory's last one count: a second revise needs new feedback.
+        d, store, lin, gh, parent = opened("revise-none")
+        lin.say("YED-20", "Too early: written before nothing.", user="someone-else")
+        lin.tag("YED-20", LABEL_REVISE)
+        tick(d)
+        tick(d)
+        runs = store.db.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
+        check("revise without feedback: asks once, builds nothing, PR still watched",
+              [r["state"] for r in runs] == ["pr_open", "needs_human"] and runs[1]["reason"] == "revise check"
+              and sum("nothing to revise" in b for _, b in lin.comments.values()) == 1
+              and lin.names("YED-20") == ["factory:pr-open"] and store.attempts(runs[1]["run_id"], False) == 0,
+              ([r["state"] for r in runs], lin.names("YED-20")))
+        lin.say("YED-20", "Return 3.")
+        lin.tag("YED-20", LABEL_REVISE)
+        outputs["next"] = "revise"
+        tick(d)
+        outputs["next"] = None
+        check("revise after the question: the new comment counts",
+              store.db.execute("SELECT * FROM runs ORDER BY run_id").fetchall()[-1]["state"] == "pr_open"
+              and "Return 3." in outputs["req"]["brief"] and "Too early" not in outputs["req"]["brief"])
+
+        d, store, lin, gh = fresh("revise-nopr")
+        lin.add("YED-21", good_brief, labels=(LABEL_REVISE,))
+        lin.say("YED-21", "Change it.")
+        tick(d)
+        runs = store.db.execute("SELECT * FROM runs").fetchall()
+        check("revise with no factory PR: asks, no build", len(runs) == 1 and runs[0]["state"] == "needs_human"
+              and "no open factory PR" in json.dumps(list(lin.comments.values())) and lin.names("YED-21") == [])
+
+        d, store, lin, gh, parent = opened("revise-closed")
+        gh.prs[0].update(state="closed")
+        lin.say("YED-20", "Fix it.")
+        lin.tag("YED-20", LABEL_REVISE)
+        tick(d)
+        runs = store.db.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
+        check("revise on a closed PR: asks, nothing built", not any(r["feedback"] for r in runs)
+              and runs[-1]["reason"] == "revise check" and len(gh.prs) == 1, [dict(r) for r in runs])
+
+        # The branch moves while the revise builds: nothing is overwritten and the parent keeps watching.
+        d, store, lin, gh, parent = opened("revise-moved")
+        lin.say("YED-20", "Return 3.")
+        lin.tag("YED-20", LABEL_REVISE)
+        orig_update = gh.update_ref
+        gh.update_ref = lambda b, s: (gh.refs.__setitem__(b, "alex-pushed"), False)[1]
+        outputs["next"] = "revise"
+        tick(d)
+        outputs["next"] = None
+        gh.update_ref = orig_update
+        runs = store.db.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
+        check("revise, branch moved: needs_human, not overwritten, parent still watches",
+              runs[-1]["state"] == "needs_human" and gh.refs[parent["branch"]] == "alex-pushed"
+              and runs[0]["state"] == "pr_open", [r["state"] for r in runs])
+
+        # Crash around the branch update, then clean ticks: one revision, parent handed over once.
+        for op in ("update_ref", "update_ref_after"):
+            d, store, lin, gh, parent = opened("revise-crash-" + op)
+            lin.say("YED-20", "Return 3.")
+            lin.tag("YED-20", LABEL_REVISE)
+            outputs["next"] = "revise"
+            gh.fail_next = op
+            try:
+                tick(d)
+            except Crash:
+                pass
+            for _ in range(2):
+                tick(d)
+            outputs["next"] = None
+            runs = store.db.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
+            check(f"revise crash at {op}: recovers once", [r["state"] for r in runs] == ["done", "pr_open"]
+                  and gh.refs[parent["branch"]] == runs[1]["expected_sha"]
+                  and sum("Revision pushed" in b for _, b in lin.comments.values()) == 1
+                  and store.attempts(runs[1]["run_id"]) == 1, [r["state"] for r in runs])
+
+        # Cancel before the push: the PR stays open, labelled and watched.
+        d, store, lin, gh, parent = opened("revise-cancel")
+        lin.say("YED-20", "Return 3.")
+        lin.tag("YED-20", LABEL_REVISE)
+        outputs["next"] = "error"
+        tick(d)
+        outputs["next"] = None
+        lin.tag("YED-20", LABEL_CANCEL)
+        tick(d)
+        runs = store.db.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
+        check("revise canceled: parent still watches, pr-open label back",
+              [r["state"] for r in runs] == ["pr_open", "canceled"] and "factory:pr-open" in lin.names("YED-20")
+              and gh.refs[parent["branch"]] == head_sha, ([r["state"] for r in runs], lin.names("YED-20")))
+
+        # An old database gains the revise columns.
+        old = os.path.join(root, "old.sqlite")
+        con = sqlite3.connect(old)
+        con.executescript(SCHEMA)   # the pre-revise schema: no parent_run or feedback
+        con.close()
+        cols = {r[1] for r in Store(old).db.execute("PRAGMA table_info(runs)")}
+        check("migration: revise columns added", {"parent_run", "feedback"} <= cols, cols)
 
     print(f"factory_dispatch selftest: {'FAILED ' + str(failed[0]) if failed[0] else 'passed'} ({cases[0]} cases)")
     return 1 if failed[0] else 0

@@ -118,7 +118,8 @@ def read_flagged(key, gql=None):
     lin = fd.Linear(key)
     try:
         data = (gql or lin._data)(FLAG_QUERY, {"t": fd.REPOS[fd.DEFAULT_REPO]["team"],
-                                                "l": list(fd.STATUS_LABELS.values()) + [fd.LABEL_TRIGGER]})
+                                                "l": list(fd.STATUS_LABELS.values()) + [fd.LABEL_TRIGGER,
+                                                                                      fd.LABEL_REVISE]})
     except fd.Retry as exc:
         return [], f"Linear unreadable ({str(exc)[:80]})"
     return data["issues"]["nodes"], None
@@ -127,13 +128,15 @@ def read_flagged(key, gql=None):
 # ---------------------------------------------------------------- the report
 
 def waiting_count(issues):
-    """Issues that would build if the cap allowed: labeled factory:build and not yet claimed, or claimed and
-    sitting in building (at the cap no attempt can start, so every one of those is waiting)."""
+    """Issues that would build if the cap allowed: labeled factory:build and not yet claimed, labeled
+    factory:revise (its PR stays pr-open until the revise is claimed), or claimed and sitting in building (at
+    the cap no attempt can start, so every one of those is waiting)."""
     n = 0
     for issue in issues:
         names = {x["name"] for x in issue["labels"]["nodes"]}
         status = names & set(fd.STATUS_LABELS.values())
-        if "factory:building" in names or (fd.LABEL_TRIGGER in names and not status):
+        if ("factory:building" in names or fd.LABEL_REVISE in names
+                or (fd.LABEL_TRIGGER in names and not status)):
             n += 1
     return n
 
@@ -418,6 +421,8 @@ def selftest():
                                                          None, t)["flags"])
     check("cap: a triggered issue already in pr-open isn't waiting",
           waiting_count([{"labels": {"nodes": [{"name": "factory:build"}, {"name": "factory:pr-open"}]}}]) == 0)
+    check("cap: a revise waiting on its open PR counts",
+          waiting_count([{"labels": {"nodes": [{"name": "factory:revise"}, {"name": "factory:pr-open"}]}}]) == 1)
     check("cap: not flagged when paused", not [f for f in build(dict(capped, stopped=True), [trig("YED-20")], None,
                                                               t)["flags"] if f["kind"] == "cap"])
     import tempfile
