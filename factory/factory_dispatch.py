@@ -726,7 +726,7 @@ class Dispatcher:
         # A revise question whose trigger came off but wasn't saved as such (a crash or timeout): it's answered.
         # Limit: `factory:revise` added again before this runs looks like the old request and gets no new comment.
         for row in self.store.db.execute("SELECT run_id, issue_id FROM runs WHERE reason='revise check' "
-                                         "AND label_acked=0").fetchall():
+                                         "AND label_acked=0 AND repo=?", (self.repo_name,)).fetchall():
             if row["issue_id"] not in {i["id"] for i in revise}:
                 self.store.update(row["run_id"], label_acked=1)
         for issue in revise:
@@ -768,7 +768,7 @@ class Dispatcher:
                 why = ("there's no new comment from you since the factory's last comment, so there's nothing to "
                        "revise from. Comment with what to change, then add `factory:revise` again.")
             elif len(feedback) > MAX_FEEDBACK:
-                why = f"the feedback comments come to over {MAX_FEEDBACK:,} characters. Shorten them, then add `factory:revise` again."
+                why = f"the feedback comments come to over {MAX_FEEDBACK:,} characters. Post one new, shorter comment (an edit isn't seen), then add `factory:revise` again."
             elif len(revision_brief(brief, feedback, parent["pr_number"])) > MAX_BRIEF:
                 why = f"the brief plus the feedback is over {MAX_BRIEF:,} characters. Shorten one, then add `factory:revise` again."
         if why:
@@ -789,8 +789,8 @@ class Dispatcher:
         and not only those in `notified`: a crash or timeout can lose that record after Linear took the comment."""
         owner = self.linear.viewer_id()
         ours = set()
-        for r in self.store.db.execute("SELECT run_id FROM runs WHERE issue_id=?", (issue["id"],)):
-            ours.update(comment_id(r["run_id"], k) for k in COMMENT_KINDS)
+        for r in self.store.db.execute("SELECT run_id, notified FROM runs WHERE issue_id=?", (issue["id"],)):
+            ours.update(comment_id(r["run_id"], k) for k in {*COMMENT_KINDS, *json.loads(r["notified"])})
         comments = sorted(self.linear.issue_comments(issue["id"]), key=lambda c: c["createdAt"])
         cutoff = max((c["createdAt"] for c in comments if c["id"] in ours), default=parent["created_at"])
         picked = [c["body"].strip() for c in comments
