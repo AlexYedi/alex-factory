@@ -31,23 +31,26 @@ The new test file is compiled, never run: this process can reach Alex's tokens,
 and agent-written code only ever runs in CI (design, rule 2).
 
 Crash tests (gate 2, third bullet) live in factory_dispatch.py --selftest, section 9,
-and are not repeated here. That selftest injects a crash at the FIRST call of each
-external write on the happy path, then checks a clean tick recovers with no duplicate:
-  covered, before and after: GitHub create_ref, GitHub create_pr, Linear comment
-  covered, before only:      Linear remove_label (the trigger), Linear add_label
-                             (factory:building), GitHub make_commit
-  plus the brief-question path (crash at remove_label) and a Linear Retry, not a
-  crash, on the terminal label (section 9b)
+and are not repeated here. That selftest kills a tick at a named point, reopens the
+database, and checks that clean ticks end in the right state with no duplicate run, branch,
+commit, PR or comment:
+  covered, before and after: every Linear label add and remove and the comment on the happy
+                             path; the comment and label writes when a run ends failed,
+                             needs_human (a refused change, the brief question) or canceled; the
+                             deferred comments; the revise question; GitHub create_ref,
+                             update_ref (revise) and create_pr
+  covered, between writes:   the tree POST and the commit POST, and each local save that
+                             follows a GitHub write, including the revise hand-over
+  covered, builder:          during the call, after it returns, before the manifest is saved,
+                             an old builder still holding the lock, a crash in every attempt
+  covered, before only:      GitHub delete_ref (section 1b)
+  plus timeouts (the write may have landed): the revise question, the pr and failed comments
 Not covered by any crash test:
-  - after remove_label / add_label, and the later label writes (pr-open, building
-    removed, needs-human, failed, canceled): labels are set-like, so a redo should
-    be harmless, but nothing proves it;
-  - after make_commit, and between its two POSTs (tree, then commit): recovery
-    rests on the commit SHA being deterministic, which the fake guarantees by
-    hashing its inputs; the real API's determinism is only asserted in the docstring;
-  - a crash during or after the builder call (a row left in "building"), and
-    during export_tree;
-  - comments on the non-happy paths (failed, needs_human, canceled, deferred).
+  - that GitHub's commit SHA is deterministic: the fake hashes what it's sent, so the tests
+    prove the same inputs are sent again, not that GitHub answers with the same SHA;
+  - during export_tree, and after delete_ref;
+  - after the builder returns quota, error or a refusal but before that is saved;
+  - files left in the runs folder: a crash while a run is finishing skips its cleanup.
 
 Python 3.9 compatible, stdlib only. Never prints the token.
 """
